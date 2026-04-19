@@ -1,0 +1,105 @@
+cat > ~/asistente.sh << 'EOF'
+#!/bin/bash
+
+# Configuración
+MODELO="$HOME/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+VOZ="$HOME/piper/voices/es_ES-carlfm-x_low.onnx"
+CONFIG="$HOME/piper/voices/es_ES-carlfm-x_low.onnx.json"
+URL="http://127.0.0.1:8080"
+
+# Función para hablar
+hablar() {
+    local texto="$1"
+    texto=$(echo "$texto" | tr -d '"' | tr -d '\r' | head -c 300)
+    
+    echo "$texto" | "$HOME/piper/piper/piper" --model "$VOZ" --config "$CONFIG" --output_file /tmp/respuesta.wav 2>/dev/null
+    aplay /tmp/respuesta.wav 2>/dev/null
+}
+
+# Verificar si el servidor ya está corriendo
+if ! curl -s "$URL/health" > /dev/null 2>&1; then
+    echo "🚀 Iniciando modelo Qwen (espera 10-15 segundos)..."
+    
+    llama-server \
+        -m "$MODELO" \
+        --host 127.0.0.1 \
+        --port 8080 \
+        -n 512 \
+        --ctx-size 2048 \
+        -b 32 \
+        --threads 4 \
+        --no-mmap \
+        --mlock \
+        > /tmp/llama_server.log 2>&1 &
+    
+    PID_SERVER=$!
+    
+    # Esperar a que el servidor esté listo
+    for i in {1..30}; do
+        if curl -s "$URL/health" > /dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    
+    if ! curl -s "$URL/health" > /dev/null 2>&1; then
+        echo "❌ Error: No se pudo iniciar el servidor. Revisa /tmp/llama_server.log"
+        exit 1
+    fi
+    
+    echo "✅ Modelo listo."
+else
+    echo "✅ Servidor ya está corriendo."
+fi
+
+echo ""
+echo "🤖 Asistente de voz listo. Escribe 'salir' para terminar."
+echo ""
+
+while true; do
+    read -p "Tú: " input
+    
+    if [ "$input" == "salir" ]; then
+        hablar "Hasta luego. Que tengas un buen día."
+        break
+    fi
+    
+    if [ -z "$input" ]; then
+        continue
+    fi
+    
+    echo "⏳ Pensando..."
+    
+    # Escapar comillas para no romper el JSON
+    input_json=$(echo "$input" | sed 's/"/\\"/g')
+    
+    # Llamar a la API
+    respuesta=$(curl -s "$URL/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"model\": \"qwen\",
+            \"messages\": [
+                {\"role\": \"system\", \"content\": \"Eres un asistente útil, amigable y muy conciso. Responde en español en máximo 2 oraciones cortas.\"},
+                {\"role\": \"user\", \"content\": \"$input_json\"}
+            ],
+            \"max_tokens\": 150,
+            \"temperature\": 0.7
+        }" | python3 -c "import sys,json; data=json.load(sys.stdin); print(data['choices'][0]['message']['content'])" 2>/dev/null)
+    
+    if [ -z "$respuesta" ]; then
+        echo "🤖 (No entendí, intenta de nuevo)"
+    else
+        echo "🤖 $respuesta"
+        hablar "$respuesta"
+    fi
+done
+
+# Opcional: detener servidor al salir
+read -p "¿Detener el modelo? (s/n): " detener
+if [ "$detener" == "s" ]; then
+    pkill -f llama-server
+    echo "🛑 Servidor detenido."
+fi
+EOF
+
+chmod +x ~/asistente.sh
