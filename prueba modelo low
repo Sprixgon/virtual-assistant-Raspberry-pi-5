@@ -1,0 +1,8 @@
+llama-cli \
+  -m ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+  -n 40 \
+  --ctx-size 512 \
+  -b 8 \
+  --threads 3 \
+  --temp 0.7 \
+  -p "Eres Aris, responde corto."
