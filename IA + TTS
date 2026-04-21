@@ -25,9 +25,9 @@ if ! curl -s "$URL/health" > /dev/null 2>&1; then
         --host 127.0.0.1 \
         --port 8080 \
         -n 512 \
-        --ctx-size 2048 \
-        -b 32 \
-        --threads 4 \
+        --ctx-size 512 \
+        -b 8 \
+        --threads 2 \
         --no-mmap \
         --mlock \
         > /tmp/llama_server.log 2>&1 &
