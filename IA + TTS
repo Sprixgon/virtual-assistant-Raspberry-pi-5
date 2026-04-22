@@ -2,7 +2,7 @@ cat > ~/asistente.sh << 'EOF'
 #!/bin/bash
 
 # Configuración
-MODELO="$HOME/models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+MODELO="$HOME/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
 VOZ="$HOME/piper/voices/es_ES-carlfm-x_low.onnx"
 CONFIG="$HOME/piper/voices/es_ES-carlfm-x_low.onnx.json"
 URL="http://127.0.0.1:8080"
@@ -24,11 +24,10 @@ if ! curl -s "$URL/health" > /dev/null 2>&1; then
         -m "$MODELO" \
         --host 127.0.0.1 \
         --port 8080 \
-        -n 512 \
+        -n 256 \
         --ctx-size 512 \
-        -b 8 \
-        --threads 2 \
-        --no-mmap \
+        -b 32 \
+        --threads 4 \
         --mlock \
         > /tmp/llama_server.log 2>&1 &
     
@@ -79,7 +78,7 @@ while true; do
         -d "{
             \"model\": \"qwen\",
             \"messages\": [
-                {\"role\": \"system\", \"content\": \"Eres un asistente útil, amigable y muy conciso. Responde en español en máximo 2 oraciones cortas.\"},
+                {\"role\": \"system\", \"content\": \"Eres un asistente útil y muy conciso. Responde en español en máximo 2 oraciones cortas.\"},
                 {\"role\": \"user\", \"content\": \"$input_json\"}
             ],
             \"max_tokens\": 150,
