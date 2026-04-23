@@ -1,4 +1,3 @@
-cat > ~/asistente_voz.py << 'PYEOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
@@ -36,7 +35,7 @@ ENERGY_THRESHOLD = 500
 SILENCE_CHUNKS = 25
 
 # Wake words para "Ades" y variaciones foneticas
-WAKE_WORDS = ["ades", "ahdes", "hades", "ades", "a des", "adés"]
+WAKE_WORDS = ["coco", "koko", "cohco", "!coco!"]
 
 
 def log(msg):
@@ -44,9 +43,9 @@ def log(msg):
 
 
 def ajustar_microfono():
-    subprocess.run(["amixer", "-c", "0", "set", "Mic", "100%", "unmute"],
+    subprocess.run(["amixer", "-c", "0", "set", "Mic", "90%", "unmute"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["amixer", "-c", "0", "set", "Capture", "100%", "cap"],
+    subprocess.run(["amixer", "-c", "0", "set", "Capture", "90%", "cap"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -269,7 +268,7 @@ def main():
         sys.exit(1)
     
     microfono = Microfono()
-    hablar("Hola. Soy Ades. Di hola Ades cuando me necesites.")
+    hablar("Hola. Soy tu asistente.")
     
     try:
         while True:
@@ -279,7 +278,7 @@ def main():
                 
                 # DELAY CRITICO: Esperar 1 segundo para que termine de hablar
                 # y vaciar el buffer del microfono para no grabar su propia voz
-                time.sleep(1.0)
+                time.sleep(0.1)
                 microfono.vaciar_buffer()
                 
                 # Ahora si grabar la pregunta del usuario
@@ -309,6 +308,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-PYEOF
-
-chmod +x ~/asistente_voz.py
