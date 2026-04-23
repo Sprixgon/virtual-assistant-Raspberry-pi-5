@@ -1,0 +1,146 @@
+cat > ~/asistente.sh << 'EOF'
+#!/bin/bash
+
+MODELO="$HOME/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+VOZ="$HOME/piper/voices/es_ES-carlfm-x_low.onnx"
+CONFIG="$HOME/piper/voices/es_ES-carlfm-x_low.onnx.json"
+URL="http://127.0.0.1:8080"
+WHISPER="$HOME/whisper.cpp/build/bin/whisper-cli"
+WHISPER_MODEL="$HOME/whisper.cpp/models/ggml-tiny.bin"
+
+hablar() {
+    local texto="$1"
+    texto=$(echo "$texto" | tr -d '"' | tr -d '\r' | head -c 300)
+    echo "$texto" | "$HOME/piper/piper/piper" --model "$VOZ" --config "$CONFIG" --output_file /tmp/respuesta.wav 2>/dev/null
+    aplay /tmp/respuesta.wav 2>/dev/null
+}
+
+escuchar() {
+    local audio_file="/tmp/entrada.wav"
+    
+    echo "[Escuchando... habla ahora (4 segundos)]" >&2
+    
+    amixer -c 0 set Mic 100% unmute 2>/dev/null
+    amixer -c 0 set Capture 100% cap 2>/dev/null
+    
+    arecord -d 4 -f S16_LE -r 16000 -c 1 "$audio_file" 2>/dev/null
+    
+    if [ ! -f "$audio_file" ]; then
+        echo "Error: No se pudo grabar audio" >&2
+        return 1
+    fi
+    
+    local size
+    size=$(stat -c%s "$audio_file")
+    if [ "$size" -lt 40000 ]; then
+        echo "El audio esta muy bajo o vacio" >&2
+        return 1
+    fi
+    
+    echo "[Procesando con whisper...]" >&2
+    
+    # Guardar output a archivo temporal
+    local output_file="/tmp/whisper_out.txt"
+    "$WHISPER" -m "$WHISPER_MODEL" -f "$audio_file" -l es -nt -t 1 --no-prints > "$output_file" 2>/dev/null
+    
+    # Leer y limpiar: eliminar saltos de linea, espacios iniciales/finales, lineas vacias
+    local transcrito
+    transcrito=$(tr -d '\n\r' < "$output_file" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    
+    if [ -z "$transcrito" ]; then
+        echo "No entendi lo que dijiste" >&2
+        return 1
+    fi
+    
+    echo "Tu (voz): $transcrito" >&2
+    printf '%s' "$transcrito"
+}
+
+if ! curl -s "$URL/health" > /dev/null 2>&1; then
+    echo "Iniciando modelo Qwen..."
+    
+    llama-server \
+        -m "$MODELO" \
+        --host 127.0.0.1 \
+        --port 8080 \
+        -n 256 \
+        --ctx-size 512 \
+        -b 32 \
+        --threads 2 \
+        --mlock \
+        > /tmp/llama_server.log 2>&1 &
+    
+    PID_SERVER=$!
+    
+    for i in {1..30}; do
+        if curl -s "$URL/health" > /dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    
+    if ! curl -s "$URL/health" > /dev/null 2>&1; then
+        echo "Error: No se pudo iniciar el servidor"
+        exit 1
+    fi
+    echo "Modelo listo."
+else
+    echo "Servidor ya esta corriendo."
+fi
+
+echo ""
+echo "Asistente listo. Opciones:"
+echo " - Escribe texto y Enter"
+echo " - Escribe 'voz' o Enter vacio para hablar"
+echo " - Escribe 'salir' para terminar"
+echo ""
+
+while true; do
+    read -p "Tu: " input
+    
+    if [ "$input" == "salir" ]; then
+        hablar "Hasta luego. Que tengas un buen dia."
+        break
+    fi
+    
+    if [ -z "$input" ] || [ "$input" == "voz" ]; then
+        input=$(escuchar)
+        # Verificar que input no este vacio y no sea solo espacios
+        input=$(echo "$input" | tr -d '\n\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ -z "$input" ]; then
+            continue
+        fi
+    fi
+    
+    echo "Pensando..."
+    
+    input_json=$(echo "$input" | sed 's/"/\\"/g')
+    
+    respuesta=$(curl -s "$URL/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"model\": \"qwen\",
+            \"messages\": [
+                {\"role\": \"system\", \"content\": \"Eres un asistente util y muy conciso. Responde en espanol en maximo 2 oraciones cortas.\"},
+                {\"role\": \"user\", \"content\": \"$input_json\"}
+            ],
+            \"max_tokens\": 150,
+            \"temperature\": 0.7
+        }" | python3 -c "import sys,json; data=json.load(sys.stdin); print(data['choices'][0]['message']['content'])" 2>/dev/null)
+    
+    if [ -z "$respuesta" ]; then
+        echo "Asistente: (No entendi, intenta de nuevo)"
+    else
+        echo "Asistente: $respuesta"
+        hablar "$respuesta"
+    fi
+done
+
+read -p "Detener el modelo? (s/n): " detener
+if [ "$detener" == "s" ]; then
+    pkill -f llama-server
+    echo "Servidor detenido."
+fi
+EOF
+
+chmod +x ~/asistente.sh
