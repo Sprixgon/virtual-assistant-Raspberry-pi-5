@@ -20,8 +20,8 @@ escuchar() {
     
     echo "[Escuchando... habla ahora (4 segundos)]" >&2
     
-    amixer -c 0 set Mic 100% unmute 2>/dev/null
-    amixer -c 0 set Capture 100% cap 2>/dev/null
+    amixer -c 0 set Mic 100% unmute >/dev/null 2>&1
+    amixer -c 0 set Capture 100% cap >/dev/null 2>&1
     
     arecord -d 4 -f S16_LE -r 16000 -c 1 "$audio_file" 2>/dev/null
     
@@ -39,11 +39,9 @@ escuchar() {
     
     echo "[Procesando con whisper...]" >&2
     
-    # Guardar output a archivo temporal
     local output_file="/tmp/whisper_out.txt"
     "$WHISPER" -m "$WHISPER_MODEL" -f "$audio_file" -l es -nt -t 1 --no-prints > "$output_file" 2>/dev/null
     
-    # Leer y limpiar: eliminar saltos de linea, espacios iniciales/finales, lineas vacias
     local transcrito
     transcrito=$(tr -d '\n\r' < "$output_file" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     
@@ -59,15 +57,25 @@ escuchar() {
 if ! curl -s "$URL/health" > /dev/null 2>&1; then
     echo "Iniciando modelo Qwen..."
     
-    llama-server \
+    # OPTIMIZACION PARA RASPBERRY PI 5 (4GB)
+    # --threads 2: usa 2 de 4 cores, deja 2 libres para whisper y sistema
+    # --ctx-size 256: suficiente para conversaciones cortas, no satura RAM
+    # -n 128: max tokens generados, respuestas concisas
+    # -b 16: batch pequeno, menos picos de CPU
+    # --mlock: evita swap que ralentiza
+    # --flash-attn off: desactivado, en ARM no hay GPU util para esto
+    # nice -n 5: prioridad media-baja, el sistema tiene prioridad
+    
+    nice -n 5 llama-server \
         -m "$MODELO" \
         --host 127.0.0.1 \
         --port 8080 \
-        -n 256 \
-        --ctx-size 512 \
-        -b 32 \
+        -n 128 \
+        --ctx-size 256 \
+        -b 16 \
         --threads 2 \
         --mlock \
+        --flash-attn off \
         > /tmp/llama_server.log 2>&1 &
     
     PID_SERVER=$!
@@ -80,7 +88,8 @@ if ! curl -s "$URL/health" > /dev/null 2>&1; then
     done
     
     if ! curl -s "$URL/health" > /dev/null 2>&1; then
-        echo "Error: No se pudo iniciar el servidor"
+        echo "Error: No se pudo iniciar el servidor. Revisa /tmp/llama_server.log"
+        cat /tmp/llama_server.log
         exit 1
     fi
     echo "Modelo listo."
@@ -105,7 +114,6 @@ while true; do
     
     if [ -z "$input" ] || [ "$input" == "voz" ]; then
         input=$(escuchar)
-        # Verificar que input no este vacio y no sea solo espacios
         input=$(echo "$input" | tr -d '\n\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         if [ -z "$input" ]; then
             continue
@@ -124,8 +132,8 @@ while true; do
                 {\"role\": \"system\", \"content\": \"Eres un asistente util y muy conciso. Responde en espanol en maximo 2 oraciones cortas.\"},
                 {\"role\": \"user\", \"content\": \"$input_json\"}
             ],
-            \"max_tokens\": 150,
-            \"temperature\": 0.7
+            \"max_tokens\": 100,
+            \"temperature\": 0.5
         }" | python3 -c "import sys,json; data=json.load(sys.stdin); print(data['choices'][0]['message']['content'])" 2>/dev/null)
     
     if [ -z "$respuesta" ]; then
