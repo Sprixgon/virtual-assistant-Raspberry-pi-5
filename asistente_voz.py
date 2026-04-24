@@ -1,13 +1,19 @@
+cat > ~/asistente_voz.py << 'EOF'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Asistente Nina - Raspberry Pi 5 (4GB)
 
 import os
 import sys
 import time
 import wave
 import struct
+import random
 import subprocess
 import requests
+import re
+import select
+import math
 
 # ============ AUTO-ACTIVAR VENV SI EXISTE ============
 VENV_PATH = os.path.expanduser("~/asistente_env")
@@ -19,66 +25,102 @@ if os.path.exists(VENV_PATH):
 import webrtcvad
 
 # ============ CONFIGURACION ============
-MODELO = os.path.expanduser("~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
-VOZ = os.path.expanduser("~/piper/voices/es_ES-carlfm-x_low.onnx")
-CONFIG = os.path.expanduser("~/piper/voices/es_ES-carlfm-x_low.onnx.json")
-URL = "http://127.0.0.1:8080"
-WHISPER = os.path.expanduser("~/whisper.cpp/build/bin/whisper-cli")
+MODELO        = os.path.expanduser("~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+URL           = "http://127.0.0.1:8080"
+WHISPER       = os.path.expanduser("~/whisper.cpp/build/bin/whisper-cli")
 WHISPER_MODEL = os.path.expanduser("~/whisper.cpp/models/ggml-tiny.bin")
 
-SAMPLE_RATE = 16000
+SAMPLE_RATE       = 16000
 CHUNK_DURATION_MS = 30
-CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION_MS / 1000)
-BYTES_PER_CHUNK = CHUNK_SIZE * 2
+CHUNK_SIZE        = int(SAMPLE_RATE * CHUNK_DURATION_MS / 1000)
+BYTES_PER_CHUNK   = CHUNK_SIZE * 2
 
-ENERGY_THRESHOLD = 500
-SILENCE_CHUNKS = 25
+ENERGY_THRESHOLD = 1200
 
-# Wake words para "Ades" y variaciones foneticas
-WAKE_WORDS = ["coco", "koko", "cohco", "!coco!"]
+SILENCE_CHUNKS_WAKE  = 25
+SILENCE_CHUNKS_QUERY = 40
+MAX_QUERY_CHUNKS     = 300
+
+WAKE_WORDS = ["nina", "nena", "ninha", "nyna", "ninaa", "niña"]
+
+RUIDO_CONOCIDO = {
+    "[música]", "(música)", "(ruido)", "(música de fundo)",
+    "(música de fondo)", "[ruido]", "(risas)", "[aplausos]",
+    "(silencio)", "[silencio]", "música", "hola", "(música de fond)",
+    "en que puedo annudarse hoy", "en que puedo ayudarte hoy",
+}
+
+CONFIRMACIONES = [
+    "Dime, señor.",
+    "Sí, señor.",
+    "Aquí estoy, señor.",
+    "A sus ordenes, señor.",
+]
+
+SYSTEM_PROMPT = (
+    "Eres Nina, una asistente de voz amable y muy concisa que vive en una Raspberry Pi. "
+    "Respondes SIEMPRE en español, con frases cortas y naturales, máximo 2 oraciones. "
+    "No uses listas, asteriscos ni Markdown. Hablas como una persona, no como un robot."
+)
+
+# ============ UTILIDADES ============
+
+def es_ruido(texto):
+    t = texto.strip().lower()
+    if len(t) < 4:
+        return True
+    if t in RUIDO_CONOCIDO:
+        return True
+    if (t.startswith('[') and t.endswith(']')) or \
+       (t.startswith('(') and t.endswith(')')):
+        return True
+    palabras = t.split()
+    if len(palabras) > 2 and len(set(palabras)) == 1:
+        return True
+    return False
 
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def ajustar_microfono():
-    subprocess.run(["amixer", "-c", "0", "set", "Mic", "90%", "unmute"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["amixer", "-c", "0", "set", "Capture", "90%", "cap"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 def calcular_energia(chunk):
     count = len(chunk) // 2
     if count == 0:
-        return 0
-    fmt = "%dh" % count
-    samples = struct.unpack(fmt, chunk)
-    sum_squares = sum((s * s) for s in samples)
-    return (sum_squares / count) ** 0.5
+        return 0.0
+    samples = struct.unpack(f"{count}h", chunk)
+    return (sum(s * s for s in samples) / count) ** 0.5
 
 
-def hablar(texto):
-    texto = texto.replace('"', '').replace('\r', '')[:300]
-    log(f"Asistente: {texto}")
-    
-    with open("/tmp/piper_input.txt", "w") as f:
-        f.write(texto)
-    
-    with open("/tmp/piper_input.txt", "r") as stdin:
-        subprocess.run(
-            [os.path.expanduser("~/piper/piper/piper"),
-             "--model", VOZ, "--config", CONFIG, "--output_file", "/tmp/respuesta.wav"],
-            stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-    
-    subprocess.run(["aplay", "/tmp/respuesta.wav"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
-    # Esperar a que termine de hablar + delay adicional
-    # aplay tipicamente dura ~1-2 segundos para frases cortas
-    time.sleep(0.5)
+def limpiar_texto_tts(texto):
+    reemplazos = [
+        (r'\+',          ' mas '),
+        (r'\*',          ' por '),
+        (r'/',           ' entre '),
+        (r'=',           ' igual a '),
+        (r'%',           ' por ciento '),
+        (r' - ',         ' menos '),
+        (r'^- ',         'menos '),
+        (r'"',           ''),
+        (r'\r',          ''),
+        (r',',           ' '),
+        (r';',           ' '),
+        (r':',           ' '),
+        (r'[()[\]]',     ''),
+        (r'\*\*.*?\*\*', ''),
+        (r'_.*?_',       ''),
+    ]
+    for patron, reemplazo in reemplazos:
+        texto = re.sub(patron, reemplazo, texto)
+    return ' '.join(texto.split())[:300]
+
+
+def ajustar_microfono():
+    for cmd in [
+        ["amixer", "-c", "0", "set", "Mic",     "90%", "unmute"],
+        ["amixer", "-c", "0", "set", "Capture", "90%", "cap"],
+    ]:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def guardar_wav(frames, archivo):
@@ -92,26 +134,64 @@ def guardar_wav(frames, archivo):
 def transcribir(archivo):
     resultado = subprocess.run(
         [WHISPER, "-m", WHISPER_MODEL, "-f", archivo,
-         "-l", "es", "-nt", "-t", "1", "--no-prints"],
+         "-l", "es", "-nt", "-t", "2", "--no-prints"],
         capture_output=True, text=True
     )
     return resultado.stdout.strip().replace('\n', ' ').replace('\r', '')
 
 
+# ============ TTS + BEEP ============
+
+def hablar(texto):
+    texto = limpiar_texto_tts(texto)
+    log(f"Nina: {texto}")
+    subprocess.run(
+        ["pico2wave", "-l", "es-ES", "-w", "/tmp/respuesta.wav", texto],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    subprocess.run(
+        ["aplay", "-q", "/tmp/respuesta.wav"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    time.sleep(0.3)
+
+
+def beep(frecuencia=880, duracion_ms=120, volumen=0.4):
+    """Tono de confirmacion generado por sintesis directa, sin dependencias."""
+    num_muestras = int(SAMPLE_RATE * duracion_ms / 1000)
+    fade_muestras = int(SAMPLE_RATE * 0.01)   # 10 ms de fade in/out
+    muestras = []
+    for i in range(num_muestras):
+        fade = min(i, num_muestras - i, fade_muestras)
+        amp  = volumen * min(fade / fade_muestras, 1.0)
+        val  = int(amp * 32767 * math.sin(2 * math.pi * frecuencia * i / SAMPLE_RATE))
+        muestras.append(struct.pack('<h', val))
+    guardar_wav(muestras, "/tmp/beep.wav")
+    subprocess.run(["aplay", "-q", "/tmp/beep.wav"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ============ LLM ============
+
 def consultar_qwen(pregunta):
     payload = {
         "model": "qwen",
         "messages": [
-            {"role": "system", "content": "Eres un asistente util y muy conciso. Responde en espanol en maximo 2 oraciones cortas."},
-            {"role": "user", "content": pregunta}
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user",   "content": pregunta},
         ],
-        "max_tokens": 100,
-        "temperature": 0.5
+        "max_tokens": 120,
+        "temperature": 0.6,
+        "top_p": 0.9,
     }
     try:
-        resp = requests.post(f"{URL}/v1/chat/completions",
-                           headers={"Content-Type": "application/json"},
-                           json=payload, timeout=30)
+        resp = requests.post(
+            f"{URL}/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+        resp.raise_for_status()
         return resp.json()["choices"][0]["message"]["content"].strip()
     except Exception as e:
         log(f"Error Qwen: {e}")
@@ -120,191 +200,229 @@ def consultar_qwen(pregunta):
 
 def iniciar_servidor():
     try:
-        r = requests.get(f"{URL}/health", timeout=2)
-        if r.status_code == 200:
-            log("Servidor ya corriendo.")
+        if requests.get(f"{URL}/health", timeout=2).status_code == 200:
+            log("Servidor Qwen ya activo.")
             return True
-    except:
+    except Exception:
         pass
-    
-    log("Iniciando Qwen...")
-    subprocess.Popen([
-        "nice", "-n", "5", "llama-server",
-        "-m", MODELO, "--host", "127.0.0.1", "--port", "8080",
-        "-n", "128", "--ctx-size", "256", "-b", "16",
-        "--threads", "2", "--mlock", "--flash-attn", "off"
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
-    for _ in range(30):
+
+    log("Iniciando servidor Qwen...")
+    subprocess.Popen(
+        [
+            "nice", "-n", "5", "llama-server",
+            "-m", MODELO,
+            "--host", "127.0.0.1", "--port", "8080",
+            "-n", "128",
+            "--ctx-size", "512",
+            "-b", "16",
+            "--threads", "3",
+            "--mlock",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    for i in range(30):
         time.sleep(1)
         try:
             if requests.get(f"{URL}/health", timeout=2).status_code == 200:
                 log("Qwen listo.")
                 return True
-        except:
+        except Exception:
             pass
-    log("Error iniciando Qwen.")
+        if i % 5 == 4:
+            log(f"  ...esperando servidor ({i+1}s)")
+
+    log("Error: no se pudo iniciar el servidor Qwen.")
     return False
 
+
+# ============ MICROFONO ============
 
 class Microfono:
     def __init__(self):
         self.proceso = None
         self._iniciar()
-    
+
     def _iniciar(self):
         ajustar_microfono()
         self.proceso = subprocess.Popen(
-            ["arecord", "-D", "default", "-r", str(SAMPLE_RATE), "-c", "1",
-             "-f", "S16_LE", "--buffer-size", str(BYTES_PER_CHUNK)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            [
+                "arecord", "-D", "default",
+                "-r", str(SAMPLE_RATE),
+                "-c", "1",
+                "-f", "S16_LE",
+                "--buffer-size", str(BYTES_PER_CHUNK * 4),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
         time.sleep(0.3)
-    
+
     def leer(self):
         data = self.proceso.stdout.read(BYTES_PER_CHUNK)
-        if len(data) < BYTES_PER_CHUNK:
-            return None
-        return data
-    
+        return data if len(data) == BYTES_PER_CHUNK else None
+
+    def vaciar_buffer(self):
+        while True:
+            r, _, _ = select.select([self.proceso.stdout], [], [], 0)
+            if not r:
+                break
+            self.proceso.stdout.read(BYTES_PER_CHUNK)
+
     def cerrar(self):
         if self.proceso:
             self.proceso.terminate()
             self.proceso.wait()
-    
-    def vaciar_buffer(self):
-        """Vacia el buffer de audio acumulado (util despues de hablar)."""
-        import select
-        # Leer todo lo que haya en el pipe sin bloquear
-        while True:
-            import select
-            disponible, _, _ = select.select([self.proceso.stdout], [], [], 0)
-            if not disponible:
-                break
-            self.proceso.stdout.read(BYTES_PER_CHUNK)
 
 
-def detectar_wake_word(microfono):
-    vad = webrtcvad.Vad(1)
-    
-    log("Escuchando 'Hola Ades'...")
-    
+# ============ DETECCION DE WAKE WORD ============
+
+def detectar_wake_word(mic):
+    vad = webrtcvad.Vad(3)
+    log("Escuchando 'Nina'...")
+
     while True:
-        ring_buffer = []
-        triggered = False
+        ring_buffer   = []
+        triggered     = False
         voiced_frames = []
         silence_count = 0
-        
+
         while True:
-            chunk = microfono.leer()
+            chunk = mic.leer()
             if chunk is None:
-                time.sleep(0.01)
+                time.sleep(0.005)
                 continue
-            
-            is_speech = vad.is_speech(chunk, SAMPLE_RATE)
-            energy = calcular_energia(chunk)
-            
+
+            es_voz    = vad.is_speech(chunk, SAMPLE_RATE)
+            energia   = calcular_energia(chunk)
+            hay_audio = es_voz or energia > ENERGY_THRESHOLD
+
             if not triggered:
-                ring_buffer.append((chunk, is_speech))
+                ring_buffer.append((chunk, es_voz))
                 if len(ring_buffer) > 50:
                     ring_buffer.pop(0)
-                
-                num_voiced = sum(1 for _, speech in ring_buffer if speech)
-                
-                if num_voiced > 0.5 * len(ring_buffer) or energy > ENERGY_THRESHOLD * 2:
-                    triggered = True
-                    voiced_frames.extend([c for c, _ in ring_buffer])
-                    ring_buffer = []
+
+                voces = sum(1 for _, v in ring_buffer if v)
+                if voces > 0.4 * len(ring_buffer) or energia > ENERGY_THRESHOLD * 2:
+                    triggered     = True
+                    voiced_frames = [c for c, _ in ring_buffer]
+                    ring_buffer   = []
                     log("Voz detectada, analizando...")
             else:
                 voiced_frames.append(chunk)
-                
-                if is_speech or energy > ENERGY_THRESHOLD:
-                    silence_count = 0
-                else:
-                    silence_count += 1
-                
-                if silence_count > SILENCE_CHUNKS and len(voiced_frames) > 10:
+                silence_count = 0 if hay_audio else silence_count + 1
+
+                es_fin = (
+                    silence_count > SILENCE_CHUNKS_WAKE and len(voiced_frames) > 10
+                ) or len(voiced_frames) > 100
+
+                if es_fin:
                     guardar_wav(voiced_frames, "/tmp/wake_check.wav")
                     texto = transcribir("/tmp/wake_check.wav").lower()
                     log(f"Escuchado: '{texto}'")
-                    
+
+                    if es_ruido(texto):
+                        log("Ruido descartado, sigo escuchando...")
+                        break
+
                     if any(w in texto for w in WAKE_WORDS):
                         return True
-                    
-                    log("No era para mi, sigo escuchando...")
-                    break
-                
-                if len(voiced_frames) > 100:
-                    guardar_wav(voiced_frames, "/tmp/wake_check.wav")
-                    texto = transcribir("/tmp/wake_check.wav").lower()
-                    log(f"Escuchado: '{texto}'")
-                    
-                    if any(w in texto for w in WAKE_WORDS):
-                        return True
-                    
-                    log("No era para mi, sigo escuchando...")
+
+                    log("No era para mí, sigo escuchando...")
                     break
 
 
-def grabar_pregunta(microfono, duracion=5):
-    """
-    Graba la pregunta del usuario.
-    Duracion extendida a 5 segundos para dar mas tiempo de respuesta.
-    """
-    log(f"Grabando pregunta ({duracion} segundos)...")
-    frames = []
-    for _ in range(int(SAMPLE_RATE / CHUNK_SIZE * duracion)):
-        chunk = microfono.leer()
-        if chunk:
-            frames.append(chunk)
-        else:
-            time.sleep(0.001)
+# ============ GRABACION DINAMICA DE PREGUNTA ============
+
+def grabar_pregunta(mic):
+    beep()                                        # tono: "ya te escucho"
+    log("Grabando pregunta (VAD dinámico)...")
+    vad           = webrtcvad.Vad(2)
+    frames        = []
+    silence_count = 0
+    grabando_voz  = False
+
+    # Vaciar el eco del beep antes de empezar a analizar
+    time.sleep(0.15)
+    mic.vaciar_buffer()
+
+    while True:
+        chunk = mic.leer()
+        if chunk is None:
+            time.sleep(0.005)
+            continue
+
+        es_voz  = vad.is_speech(chunk, SAMPLE_RATE)
+        energia = calcular_energia(chunk)
+        hay_voz = es_voz or energia > ENERGY_THRESHOLD
+
+        frames.append(chunk)
+
+        if hay_voz:
+            grabando_voz  = True
+            silence_count = 0
+        elif grabando_voz:
+            silence_count += 1
+
+        if grabando_voz and silence_count > SILENCE_CHUNKS_QUERY:
+            log(f"Pregunta lista ({len(frames) * CHUNK_DURATION_MS / 1000:.1f}s)")
+            break
+
+        if len(frames) >= MAX_QUERY_CHUNKS:
+            log("Límite máximo de grabación alcanzado.")
+            break
+
     guardar_wav(frames, "/tmp/pregunta.wav")
+    return transcribir("/tmp/pregunta.wav")
 
+
+# ============ BUCLE PRINCIPAL ============
 
 def main():
     if not iniciar_servidor():
         sys.exit(1)
-    
-    microfono = Microfono()
-    hablar("Hola. Soy tu asistente.")
-    
+
+    mic = Microfono()
+    hablar("Hola. Soy Nina, tu asistente. Llámame cuando me necesites.")
+
     try:
         while True:
-            if detectar_wake_word(microfono):
-                # Responder al wake word
-                hablar("Dime señor.")
-                
-                # DELAY CRITICO: Esperar 1 segundo para que termine de hablar
-                # y vaciar el buffer del microfono para no grabar su propia voz
-                time.sleep(0.1)
-                microfono.vaciar_buffer()
-                
-                # Ahora si grabar la pregunta del usuario
-                grabar_pregunta(microfono, duracion=5)
-                
-                pregunta = transcribir("/tmp/pregunta.wav")
+            if detectar_wake_word(mic):
+                hablar(random.choice(CONFIRMACIONES))
+
+                time.sleep(0.8)
+                mic.vaciar_buffer()
+
+                pregunta = grabar_pregunta(mic)
                 log(f"Usuario: {pregunta}")
-                
-                if not pregunta or len(pregunta) < 2:
-                    hablar("No te entendi. Intenta de nuevo.")
+
+                if not pregunta or len(pregunta.strip()) < 3:
+                    hablar("No te escuché bien, señor. Intente de nuevo.")
+                    time.sleep(0.8)
+                    mic.vaciar_buffer()
                     continue
-                
+
                 log("Pensando...")
                 respuesta = consultar_qwen(pregunta)
-                
+
                 if respuesta:
                     hablar(respuesta)
                 else:
-                    hablar("No pude procesar tu pregunta.")
-                    
+                    hablar("Lo siento, señor. No pude procesar eso en este momento.")
+
+                time.sleep(0.8)
+                mic.vaciar_buffer()
+
     except KeyboardInterrupt:
-        log("Deteniendo...")
-        hablar("Hasta luego.")
+        log("Deteniendo asistente...")
+        hablar("Hasta luego, señor.")
     finally:
-        microfono.cerrar()
+        mic.cerrar()
 
 
 if __name__ == "__main__":
     main()
+EOF
+
+chmod +x ~/asistente_voz.py
