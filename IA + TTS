@@ -8,8 +8,40 @@ URL="http://127.0.0.1:8080"
 # Funcion para hablar con picoTTS
 hablar() {
     local texto="$1"
-    texto=$(echo "$texto" | tr -d '"' | tr -d '\r' | head -c 300)
     
+    # Limpiar comillas y retornos de carro
+    texto=$(echo "$texto" | tr -d '"' | tr -d '\r')
+    
+    # Reemplazar simbolos matematicos por palabras en espanol
+    texto=$(echo "$texto" | sed 's/\+/ mas /g')
+    texto=$(echo "$texto" | sed 's/\*/ por /g')
+    texto=$(echo "$texto" | sed 's/\// entre /g')
+    texto=$(echo "$texto" | sed 's/=/ igual a /g')
+    texto=$(echo "$texto" | sed 's/%/ por ciento /g')
+    
+    # Reemplazar guion como operador matematico (con espacios)
+    texto=$(echo "$texto" | sed 's/ - / menos /g')
+    texto=$(echo "$texto" | sed 's/^- /menos /g')
+    texto=$(echo "$texto" | sed 's/ -$/ menos/g')
+    
+    # Eliminar comas para evitar pausas bruscas o lectura de "coma"
+    texto=$(echo "$texto" | sed 's/,/ /g')
+    
+    # Eliminar otros caracteres que picoTTS lee mal
+    texto=$(echo "$texto" | sed 's/;/ /g')
+    texto=$(echo "$texto" | sed 's/:/ /g')
+    texto=$(echo "$texto" | sed 's/(//g')
+    texto=$(echo "$texto" | sed 's/)//g')
+    texto=$(echo "$texto" | sed 's/\[//g')
+    texto=$(echo "$texto" | sed 's/\]//g')
+    
+    # Limpiar espacios multiples
+    texto=$(echo "$texto" | tr -s ' ')
+    
+    # Limitar longitud
+    texto=$(echo "$texto" | head -c 300)
+    
+    # Generar y reproducir audio
     pico2wave -l es-ES -w /tmp/respuesta.wav "$texto" 2>/dev/null
     aplay /tmp/respuesta.wav 2>/dev/null
 }
