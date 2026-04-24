@@ -1,24 +1,22 @@
 cat > ~/asistente.sh << 'EOF'
 #!/bin/bash
 
-# Configuración
+# Configuracion
 MODELO="$HOME/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-VOZ="$HOME/piper/voices/es_ES-carlfm-x_low.onnx"
-CONFIG="$HOME/piper/voices/es_ES-carlfm-x_low.onnx.json"
 URL="http://127.0.0.1:8080"
 
-# Función para hablar
+# Funcion para hablar con picoTTS
 hablar() {
     local texto="$1"
     texto=$(echo "$texto" | tr -d '"' | tr -d '\r' | head -c 300)
     
-    echo "$texto" | "$HOME/piper/piper/piper" --model "$VOZ" --config "$CONFIG" --output_file /tmp/respuesta.wav 2>/dev/null
+    pico2wave -l es-ES -w /tmp/respuesta.wav "$texto" 2>/dev/null
     aplay /tmp/respuesta.wav 2>/dev/null
 }
 
-# Verificar si el servidor ya está corriendo
+# Verificar si el servidor ya esta corriendo
 if ! curl -s "$URL/health" > /dev/null 2>&1; then
-    echo "🚀 Iniciando modelo Qwen (espera 10-15 segundos)..."
+    echo "Iniciando modelo Qwen (espera 10-15 segundos)..."
     
     llama-server \
         -m "$MODELO" \
@@ -33,7 +31,7 @@ if ! curl -s "$URL/health" > /dev/null 2>&1; then
     
     PID_SERVER=$!
     
-    # Esperar a que el servidor esté listo
+    # Esperar a que el servidor este listo
     for i in {1..30}; do
         if curl -s "$URL/health" > /dev/null 2>&1; then
             break
@@ -42,24 +40,24 @@ if ! curl -s "$URL/health" > /dev/null 2>&1; then
     done
     
     if ! curl -s "$URL/health" > /dev/null 2>&1; then
-        echo "❌ Error: No se pudo iniciar el servidor. Revisa /tmp/llama_server.log"
+        echo "Error: No se pudo iniciar el servidor. Revisa /tmp/llama_server.log"
         exit 1
     fi
     
-    echo "✅ Modelo listo."
+    echo "Modelo listo."
 else
-    echo "✅ Servidor ya está corriendo."
+    echo "Servidor ya esta corriendo."
 fi
 
 echo ""
-echo "🤖 Asistente de voz listo. Escribe 'salir' para terminar."
+echo "Asistente de voz listo. Escribe 'salir' para terminar."
 echo ""
 
 while true; do
-    read -p "Tú: " input
+    read -p "Tu: " input
     
     if [ "$input" == "salir" ]; then
-        hablar "Hasta luego. Que tengas un buen día."
+        hablar "Hasta luego. Que tengas un buen dia."
         break
     fi
     
@@ -67,7 +65,7 @@ while true; do
         continue
     fi
     
-    echo "⏳ Pensando..."
+    echo "Pensando..."
     
     # Escapar comillas para no romper el JSON
     input_json=$(echo "$input" | sed 's/"/\\"/g')
@@ -78,7 +76,7 @@ while true; do
         -d "{
             \"model\": \"qwen\",
             \"messages\": [
-                {\"role\": \"system\", \"content\": \"Eres un asistente útil y muy conciso. Responde en español en máximo 2 oraciones cortas.\"},
+                {\"role\": \"system\", \"content\": \"Eres un asistente util y muy conciso. Responde en espanol en maximo 2 oraciones cortas.\"},
                 {\"role\": \"user\", \"content\": \"$input_json\"}
             ],
             \"max_tokens\": 150,
@@ -86,18 +84,18 @@ while true; do
         }" | python3 -c "import sys,json; data=json.load(sys.stdin); print(data['choices'][0]['message']['content'])" 2>/dev/null)
     
     if [ -z "$respuesta" ]; then
-        echo "🤖 (No entendí, intenta de nuevo)"
+        echo "(No entendi, intenta de nuevo)"
     else
-        echo "🤖 $respuesta"
+        echo "$respuesta"
         hablar "$respuesta"
     fi
 done
 
 # Opcional: detener servidor al salir
-read -p "¿Detener el modelo? (s/n): " detener
+read -p "Detener el modelo? (s/n): " detener
 if [ "$detener" == "s" ]; then
     pkill -f llama-server
-    echo "🛑 Servidor detenido."
+    echo "Servidor detenido."
 fi
 EOF
 
