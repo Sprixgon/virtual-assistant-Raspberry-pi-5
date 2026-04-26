@@ -1,7 +1,8 @@
+cat > ~/memoria.py << 'FINARCHIVO'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Módulo de memoria persistente y recordatorios para Nina.
+Modulo de memoria persistente y recordatorios para Nina.
 Requiere:  pip install apscheduler --break-system-packages
 """
 
@@ -9,48 +10,61 @@ import sqlite3
 import time
 import threading
 import requests
+import re as _re
 from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron   import CronTrigger
-from apscheduler.triggers.date   import DateTrigger
+from apscheduler.triggers.cron     import CronTrigger
+from apscheduler.triggers.date     import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 
-DB_PATH = "/home/pi/nina_memoria.db"   # ajusta a tu usuario
+DB_PATH = "/home/juan/nina_memoria.db"
 
 
 # ─────────────────────────────────────────────
-#  INICIALIZACIÓN
+#  INICIALIZACION
 # ─────────────────────────────────────────────
 
 def init_db():
-    """Crea las tablas si no existen."""
     con = sqlite3.connect(DB_PATH)
     cur = con.cursor()
     cur.executescript("""
         CREATE TABLE IF NOT EXISTS user_profile (
-            key   TEXT PRIMARY KEY,
-            value TEXT,
+            key        TEXT PRIMARY KEY,
+            value      TEXT,
             updated_at TEXT DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS conversations (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
             summary    TEXT,
-            full_turns TEXT,          -- JSON con turns del chat
+            full_turns TEXT,
             created_at TEXT DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS reminders (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            texto       TEXT NOT NULL,
-            trigger_type TEXT NOT NULL,  -- 'date' | 'cron' | 'interval'
-            trigger_data TEXT NOT NULL,  -- JSON con parámetros del trigger
-            repeat      INTEGER DEFAULT 0,
-            active      INTEGER DEFAULT 1,
-            created_at  TEXT DEFAULT (datetime('now'))
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            texto             TEXT NOT NULL,
+            trigger_type      TEXT NOT NULL,
+            trigger_data      TEXT NOT NULL,
+            repeat            INTEGER DEFAULT 0,
+            active            INTEGER DEFAULT 1,
+            con_confirmacion  INTEGER DEFAULT 0,
+            intentos          INTEGER DEFAULT 0,
+            cumplido          INTEGER DEFAULT 0,
+            created_at        TEXT DEFAULT (datetime('now'))
         );
     """)
+    # migrar tabla existente si le faltan columnas nuevas
+    for col, defval in [
+        ("con_confirmacion", "INTEGER DEFAULT 0"),
+        ("intentos",         "INTEGER DEFAULT 0"),
+        ("cumplido",         "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            cur.execute(f"ALTER TABLE reminders ADD COLUMN {col} {defval}")
+        except sqlite3.OperationalError:
+            pass
     con.commit()
     con.close()
 
@@ -59,8 +73,7 @@ def init_db():
 #  PERFIL DE USUARIO
 # ─────────────────────────────────────────────
 
-def guardar_dato(key: str, value: str):
-    """Guarda o actualiza un dato del usuario (nombre, hábito, etc.)."""
+def guardar_dato(key, value):
     con = sqlite3.connect(DB_PATH)
     con.execute("""
         INSERT INTO user_profile (key, value, updated_at)
@@ -73,7 +86,7 @@ def guardar_dato(key: str, value: str):
     con.close()
 
 
-def obtener_dato(key: str) -> str | None:
+def obtener_dato(key):
     con = sqlite3.connect(DB_PATH)
     row = con.execute(
         "SELECT value FROM user_profile WHERE key = ?", (key.lower().strip(),)
@@ -82,16 +95,14 @@ def obtener_dato(key: str) -> str | None:
     return row[0] if row else None
 
 
-def todos_los_datos() -> dict:
-    """Devuelve todo el perfil como diccionario."""
+def todos_los_datos():
     con = sqlite3.connect(DB_PATH)
     rows = con.execute("SELECT key, value FROM user_profile").fetchall()
     con.close()
     return {k: v for k, v in rows}
 
 
-def perfil_como_texto() -> str:
-    """Formatea el perfil para incluirlo en el system prompt."""
+def perfil_como_texto():
     datos = todos_los_datos()
     if not datos:
         return ""
@@ -99,15 +110,18 @@ def perfil_como_texto() -> str:
     return "Datos del usuario:\n" + "\n".join(lineas)
 
 
+def borrar_perfil():
+    con = sqlite3.connect(DB_PATH)
+    con.execute("DELETE FROM user_profile")
+    con.commit()
+    con.close()
+
+
 # ─────────────────────────────────────────────
-#  CONVERSACIONES (resumen)
+#  CONVERSACIONES
 # ─────────────────────────────────────────────
 
-def guardar_conversacion(summary: str, turns: list):
-    """
-    Guarda el resumen y los turnos de la conversación.
-    turns: lista de dict {"role": ..., "content": ...}
-    """
+def guardar_conversacion(summary, turns):
     import json
     con = sqlite3.connect(DB_PATH)
     con.execute(
@@ -118,8 +132,7 @@ def guardar_conversacion(summary: str, turns: list):
     con.close()
 
 
-def ultimas_conversaciones(n: int = 3) -> list[dict]:
-    """Devuelve los últimos n resúmenes para el contexto."""
+def ultimas_conversaciones(n=3):
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
         "SELECT summary, created_at FROM conversations ORDER BY id DESC LIMIT ?", (n,)
@@ -128,8 +141,7 @@ def ultimas_conversaciones(n: int = 3) -> list[dict]:
     return [{"summary": r[0], "when": r[1]} for r in rows]
 
 
-def contexto_reciente_texto(n: int = 3) -> str:
-    """Formatea los resúmenes para el system prompt."""
+def contexto_reciente_texto(n=3):
     convs = ultimas_conversaciones(n)
     if not convs:
         return ""
@@ -137,8 +149,7 @@ def contexto_reciente_texto(n: int = 3) -> str:
     return "Conversaciones recientes:\n" + "\n".join(lineas)
 
 
-def resumir_con_llm(turns: list, url: str = "http://127.0.0.1:8080") -> str:
-    """Pide a Qwen que resuma la conversación en una oración."""
+def resumir_con_llm(turns, url="http://127.0.0.1:8080"):
     import json
     turnos_txt = "\n".join(
         f"{t['role'].upper()}: {t['content']}" for t in turns
@@ -147,10 +158,10 @@ def resumir_con_llm(turns: list, url: str = "http://127.0.0.1:8080") -> str:
         "model": "qwen",
         "messages": [
             {"role": "system", "content":
-                "Eres un asistente que resume conversaciones en UNA sola oración "
-                "en español, sin adornos. Solo la oración, nada más."},
+                "Eres un asistente que resume conversaciones en UNA sola oracion "
+                "en español, sin adornos. Solo la oracion, nada mas."},
             {"role": "user", "content":
-                f"Resume esta conversación:\n{turnos_txt}"}
+                f"Resume esta conversacion:\n{turnos_txt}"}
         ],
         "max_tokens": 80,
         "temperature": 0.3,
@@ -164,269 +175,433 @@ def resumir_con_llm(turns: list, url: str = "http://127.0.0.1:8080") -> str:
         r.raise_for_status()
         return r.json()["choices"][0]["message"]["content"].strip()
     except Exception:
-        # Resumen de emergencia sin LLM
         return "; ".join(
             t["content"][:60] for t in turns if t["role"] == "user"
         )[:200]
 
 
 # ─────────────────────────────────────────────
-#  RECORDATORIOS + SCHEDULER
+#  RECORDATORIOS
 # ─────────────────────────────────────────────
 
-_hablar_fn = None   # se inyecta desde asistente_voz.py
-_scheduler  = None
+_hablar_fn          = None
+_escuchar_fn        = None
+_scheduler          = None
+_esperando_confirm  = threading.Event()
+_lock_confirm       = threading.Lock()
 
 
-def init_scheduler(hablar_callback):
-    """
-    Inicia el scheduler y carga los recordatorios persistidos.
-    hablar_callback: la función hablar() del asistente principal.
-    """
-    global _hablar_fn, _scheduler
-    _hablar_fn = hablar_callback
+def init_scheduler(hablar_callback, escuchar_callback):
+    global _hablar_fn, _escuchar_fn, _scheduler
+    _hablar_fn   = hablar_callback
+    _escuchar_fn = escuchar_callback
 
     _scheduler = BackgroundScheduler(timezone="America/Bogota")
     _scheduler.start()
     _cargar_recordatorios_db()
 
 
-def _disparar_recordatorio(reminder_id: int, texto: str, repeat: bool):
-    """Callback que ejecuta el scheduler al dispararse un recordatorio."""
-    if _hablar_fn:
-        _hablar_fn(f"Recordatorio: {texto}")
-    if not repeat:
-        # elimina de BD si no se repite
-        _desactivar_recordatorio(reminder_id)
+def marcar_cumplido(reminder_id):
+    con = sqlite3.connect(DB_PATH)
+    con.execute(
+        "UPDATE reminders SET cumplido = 1, active = 0 WHERE id = ?",
+        (reminder_id,)
+    )
+    con.commit()
+    con.close()
 
 
-def _desactivar_recordatorio(reminder_id: int):
+def incrementar_intento(reminder_id):
+    con = sqlite3.connect(DB_PATH)
+    con.execute(
+        "UPDATE reminders SET intentos = intentos + 1 WHERE id = ?",
+        (reminder_id,)
+    )
+    con.commit()
+    con.close()
+
+
+def obtener_intentos(reminder_id):
+    con = sqlite3.connect(DB_PATH)
+    row = con.execute(
+        "SELECT intentos FROM reminders WHERE id = ?", (reminder_id,)
+    ).fetchone()
+    con.close()
+    return row[0] if row else 0
+
+
+def _desactivar_recordatorio(reminder_id):
     con = sqlite3.connect(DB_PATH)
     con.execute("UPDATE reminders SET active = 0 WHERE id = ?", (reminder_id,))
     con.commit()
     con.close()
 
 
+def _es_confirmacion(texto):
+    """Detecta si el texto del usuario es una confirmacion positiva."""
+    if not texto:
+        return False
+    t = texto.lower().strip()
+    palabras_ok = [
+        "si", "sí", "listo", "ya", "hecho", "hice", "esta", "está",
+        "claro", "ok", "dale", "confirmo", "confirmado", "lo hice",
+        "ya lo hice", "ya esta", "ya está", "lo hice", "termine",
+    ]
+    return any(p in t for p in palabras_ok)
+
+
+def _disparar_recordatorio(reminder_id, texto, repeat, con_confirmacion):
+    """Callback del scheduler al dispararse un recordatorio."""
+    if _hablar_fn:
+        _hablar_fn(f"Recordatorio: {texto}")
+
+    if con_confirmacion:
+        _flujo_confirmacion(reminder_id, texto, repeat)
+    else:
+        if not repeat:
+            _desactivar_recordatorio(reminder_id)
+
+
+def _flujo_confirmacion(reminder_id, texto, repeat):
+    """Espera confirmacion del usuario. Reintenta si no responde."""
+    MAX_INTENTOS = 2
+    ESPERA_REINTENTO = 5 * 60   # 5 minutos en segundos
+
+    time.sleep(1)
+    if _hablar_fn:
+        _hablar_fn("Ya lo hiciste?")
+
+    respuesta = _escuchar_fn(timeout=30) if _escuchar_fn else None
+
+    if _es_confirmacion(respuesta):
+        if _hablar_fn:
+            _hablar_fn("Perfecto, senor. Marcado como hecho.")
+        marcar_cumplido(reminder_id)
+        if repeat:
+            _desactivar_recordatorio(reminder_id)
+        return
+
+    # No confirmo — verificar intentos
+    intentos_actuales = obtener_intentos(reminder_id)
+    incrementar_intento(reminder_id)
+
+    if intentos_actuales >= MAX_INTENTOS:
+        if _hablar_fn:
+            _hablar_fn(f"Senor, ya le avisé {MAX_INTENTOS} veces lo de {texto}. Lo marco como perdido.")
+        _desactivar_recordatorio(reminder_id)
+        return
+
+    # Agenda reintento en 5 minutos
+    if _hablar_fn:
+        _hablar_fn("De acuerdo, le recuerdo en 5 minutos.")
+
+    run_date = datetime.now() + timedelta(seconds=ESPERA_REINTENTO)
+    _scheduler.add_job(
+        _disparar_recordatorio,
+        trigger=DateTrigger(run_date=run_date),
+        args=[reminder_id, texto, repeat, True],
+        id=f"reintento_{reminder_id}_{intentos_actuales}",
+        replace_existing=True,
+        misfire_grace_time=60,
+    )
+
+
 def _cargar_recordatorios_db():
-    """Restaura los recordatorios activos al arrancar."""
     import json
     con = sqlite3.connect(DB_PATH)
     rows = con.execute(
-        "SELECT id, texto, trigger_type, trigger_data, repeat "
+        "SELECT id, texto, trigger_type, trigger_data, repeat, con_confirmacion "
         "FROM reminders WHERE active = 1"
     ).fetchall()
     con.close()
 
-    for rid, texto, ttype, tdata_raw, repeat in rows:
+    for rid, texto, ttype, tdata_raw, repeat, con_conf in rows:
         tdata = json.loads(tdata_raw)
-        _agendar_job(rid, texto, ttype, tdata, bool(repeat))
+        _agendar_job(rid, texto, ttype, tdata, bool(repeat), bool(con_conf))
 
 
-def _agendar_job(rid, texto, ttype, tdata, repeat):
-    """Agrega un job al scheduler según el tipo de trigger."""
+def _agendar_job(rid, texto, ttype, tdata, repeat, con_confirmacion):
     job_id = f"reminder_{rid}"
 
     if ttype == "date":
-        # tdata: {"run_date": "2025-06-01 07:30:00"}
         run_date = datetime.fromisoformat(tdata["run_date"])
         if run_date <= datetime.now():
-            return   # ya pasó
+            return
         trigger = DateTrigger(run_date=run_date)
-
     elif ttype == "cron":
-        # tdata: {"hour": 7, "minute": 30, "day_of_week": "mon-fri"}
         trigger = CronTrigger(**tdata)
-
     elif ttype == "interval":
-        # tdata: {"hours": 2} | {"minutes": 30}
         trigger = IntervalTrigger(**tdata)
-
     else:
         return
 
     _scheduler.add_job(
         _disparar_recordatorio,
         trigger=trigger,
-        args=[rid, texto, repeat],
+        args=[rid, texto, repeat, con_confirmacion],
         id=job_id,
         replace_existing=True,
         misfire_grace_time=60,
     )
 
 
-def agregar_recordatorio(
-    texto: str,
-    trigger_type: str,
-    trigger_data: dict,
-    repeat: bool = False
-) -> int:
-    """
-    Persiste y agenda un recordatorio.
-
-    Ejemplos de uso:
-        # Una sola vez mañana a las 7:30
-        agregar_recordatorio(
-            "Tomar vitaminas",
-            "date",
-            {"run_date": "2025-06-01 07:30:00"}
-        )
-
-        # Cada día lunes a viernes a las 8:00
-        agregar_recordatorio(
-            "Reunión de equipo",
-            "cron",
-            {"hour": 8, "minute": 0, "day_of_week": "mon-fri"},
-            repeat=True
-        )
-
-        # Cada 2 horas
-        agregar_recordatorio(
-            "Tomar agua",
-            "interval",
-            {"hours": 2},
-            repeat=True
-        )
-    """
+def agregar_recordatorio(texto, trigger_type, trigger_data, repeat=False, con_confirmacion=False):
     import json
     con = sqlite3.connect(DB_PATH)
     cur = con.cursor()
     cur.execute(
-        "INSERT INTO reminders (texto, trigger_type, trigger_data, repeat) "
-        "VALUES (?, ?, ?, ?)",
-        (texto, trigger_type, json.dumps(trigger_data), int(repeat))
+        "INSERT INTO reminders "
+        "(texto, trigger_type, trigger_data, repeat, con_confirmacion) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (texto, trigger_type, json.dumps(trigger_data), int(repeat), int(con_confirmacion))
     )
     rid = cur.lastrowid
     con.commit()
     con.close()
-
-    _agendar_job(rid, texto, trigger_type, trigger_data, repeat)
+    _agendar_job(rid, texto, trigger_type, trigger_data, repeat, con_confirmacion)
     return rid
 
 
-def listar_recordatorios() -> list[dict]:
-    """Devuelve recordatorios activos para mostrar al usuario."""
-    import json
-    con = sqlite3.connect(DB_PATH)
-    rows = con.execute(
-        "SELECT id, texto, trigger_type, trigger_data, repeat, created_at "
-        "FROM reminders WHERE active = 1 ORDER BY id DESC"
-    ).fetchall()
-    con.close()
-    return [
-        {"id": r[0], "texto": r[1], "tipo": r[2],
-         "config": json.loads(r[3]), "repeat": bool(r[4]), "created": r[5]}
-        for r in rows
-    ]
-
-
-def cancelar_recordatorio(reminder_id: int):
+def cancelar_recordatorio(reminder_id):
     _desactivar_recordatorio(reminder_id)
     job_id = f"reminder_{reminder_id}"
     if _scheduler and _scheduler.get_job(job_id):
         _scheduler.remove_job(job_id)
 
 
+def cancelar_recordatorio_por_nombre(nombre):
+    """Cancela el primer recordatorio activo cuyo texto contenga nombre."""
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "SELECT id FROM reminders WHERE active=1 AND lower(texto) LIKE ?",
+        (f"%{nombre.lower()}%",)
+    ).fetchall()
+    con.close()
+    if not rows:
+        return False
+    for (rid,) in rows:
+        cancelar_recordatorio(rid)
+    return True
+
+
+def listar_recordatorios_activos():
+    import json
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "SELECT id, texto, trigger_type, trigger_data, repeat, con_confirmacion "
+        "FROM reminders WHERE active=1 ORDER BY id"
+    ).fetchall()
+    con.close()
+    return [
+        {
+            "id": r[0], "texto": r[1], "tipo": r[2],
+            "config": json.loads(r[3]), "repeat": bool(r[4]),
+            "con_confirmacion": bool(r[5]),
+        }
+        for r in rows
+    ]
+
+
+def obtener_recordatorios_hoy():
+    """Devuelve recordatorios cron/interval activos y date de hoy."""
+    import json
+    hoy = datetime.now().strftime("%Y-%m-%d")
+    con = sqlite3.connect(DB_PATH)
+    rows = con.execute(
+        "SELECT id, texto, trigger_type, trigger_data FROM reminders WHERE active=1"
+    ).fetchall()
+    con.close()
+    resultado = []
+    for rid, texto, ttype, tdata_raw in rows:
+        tdata = json.loads(tdata_raw)
+        if ttype in ("cron", "interval"):
+            resultado.append({"id": rid, "texto": texto, "tipo": ttype})
+        elif ttype == "date":
+            if tdata.get("run_date", "").startswith(hoy):
+                resultado.append({"id": rid, "texto": texto, "tipo": ttype,
+                                  "hora": tdata["run_date"][11:16]})
+    return resultado
+
+
+def obtener_siguiente_recordatorio():
+    """Devuelve el próximo job del scheduler."""
+    if not _scheduler:
+        return None
+    jobs = _scheduler.get_jobs()
+    if not jobs:
+        return None
+    jobs_con_fecha = []
+    for job in jobs:
+        try:
+            nf = job.next_run_time
+            if nf:
+                jobs_con_fecha.append((nf, job))
+        except Exception:
+            pass
+    if not jobs_con_fecha:
+        return None
+    jobs_con_fecha.sort(key=lambda x: x[0])
+    siguiente_time, siguiente_job = jobs_con_fecha[0]
+    return {"job_id": siguiente_job.id, "cuando": siguiente_time}
+
+
 # ─────────────────────────────────────────────
-#  EXTRACCIÓN AUTOMÁTICA DE DATOS DEL USUARIO
+#  EXTRACCION AUTOMATICA DE PERFIL
 # ─────────────────────────────────────────────
 
 PATRONES_PERFIL = [
-    # (regex, key)  — se expande según necesites
-    (r"me llamo\s+(\w+)",              "nombre"),
-    (r"mi nombre es\s+(\w+)",          "nombre"),
-    (r"tengo\s+(\d+)\s+años",          "edad"),
-    (r"soy\s+(desarrollador|médico|ingeniero|estudiante|chef|\w+)",  "profesion"),
-    (r"vivo en\s+(.+?)[\.,]",          "ciudad"),
-    (r"trabajo\s+(?:en|para)\s+(.+?)[\.,]", "empresa"),
-    (r"me levanto a las\s+([\d:apm ]+)", "hora_despertar"),
-    (r"duermo a las\s+([\d:apm ]+)",    "hora_dormir"),
-    (r"hago ejercicio\s+(.+?)[\.,]",    "rutina_ejercicio"),
-    (r"tomo\s+(.+?)\s+(?:cada día|diario|todos los días)", "medicamento_habito"),
+    (r"me llamo\s+(\w+)",                                          "nombre"),
+    (r"mi nombre es\s+(\w+)",                                      "nombre"),
+    (r"tengo\s+(\d+)\s+a(?:ñ|n)os",                               "edad"),
+    (r"soy\s+(desarrollador|medico|ingeniero|estudiante|chef|\w+)","profesion"),
+    (r"vivo en\s+(.+?)[\.,]",                                      "ciudad"),
+    (r"trabajo\s+(?:en|para)\s+(.+?)[\.,]",                        "empresa"),
+    (r"me levanto a las\s+([\d:apm ]+)",                           "hora_despertar"),
+    (r"duermo a las\s+([\d:apm ]+)",                               "hora_dormir"),
+    (r"hago ejercicio\s+(.+?)[\.,]",                               "rutina_ejercicio"),
+    (r"tomo\s+(.+?)\s+(?:cada d(?:i|í)a|diario|todos los d(?:i|í)as)", "medicamento_habito"),
 ]
 
-def extraer_y_guardar_perfil(texto: str):
-    """
-    Analiza el texto del usuario y guarda automáticamente
-    los datos personales que detecta.
-    """
-    import re
+def extraer_y_guardar_perfil(texto):
     texto_lower = texto.lower()
     for patron, key in PATRONES_PERFIL:
-        m = re.search(patron, texto_lower)
+        m = _re.search(patron, texto_lower)
         if m:
             guardar_dato(key, m.group(1).strip().title())
 
 
 # ─────────────────────────────────────────────
-#  DETECCIÓN DE INTENCIÓN DE RECORDATORIO
+#  DETECCION DE INTENCION DE RECORDATORIO
 # ─────────────────────────────────────────────
 
-import re as _re
-
 _INTENT_RECORDATORIO = [
-    r"recuérdame",
+    r"recu[eé]rdame",
     r"ponme (?:un )?recordatorio",
-    r"avísame",
+    r"av[ií]same",
     r"alarma para",
     r"agenda (?:que|para)",
+    r"despi[eé]rtame",
+    r"temporizador de",
+    r"pon (?:un )?temporizador",
 ]
 
-def detectar_intencion_recordatorio(texto: str) -> bool:
+def detectar_intencion_recordatorio(texto):
     t = texto.lower()
     return any(_re.search(p, t) for p in _INTENT_RECORDATORIO)
 
 
-def parsear_recordatorio_simple(texto: str) -> dict | None:
-    """
-    Parsing básico de lenguaje natural para recordatorios simples.
-    Para casos complejos se delega al LLM.
-
-    Soporta:
-        "recuérdame tomar agua cada 2 horas"
-        "recuérdame la reunión mañana a las 9"
-        "ponme recordatorio todos los días a las 7:30"
-    """
-    import json
+def detectar_con_confirmacion(texto):
     t = texto.lower()
+    return bool(_re.search(r"con confirmaci[oó]n", t))
 
-    # ── intervalo: "cada N horas/minutos"
-    m = _re.search(r"cada (\d+)\s*(hora|horas|minuto|minutos)", t)
+
+def parsear_recordatorio_simple(texto):
+    t = texto.lower()
+    con_conf = detectar_con_confirmacion(t)
+    t_limpio = _re.sub(r"con confirmaci[oó]n", "", t).strip()
+
+    # intervalo: "cada N horas/minutos"
+    m = _re.search(r"cada (\d+)\s*(hora|horas|minuto|minutos)", t_limpio)
     if m:
         n, unit = int(m.group(1)), m.group(2)
         kwargs = {"hours": n} if "hora" in unit else {"minutes": n}
-        contenido = _re.sub(r"recuérdame|avísame|ponme.*?recordatorio", "", t).strip()
-        contenido = _re.sub(r"cada \d+ (hora|horas|minuto|minutos)", "", contenido).strip()
+        contenido = _re.sub(
+            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|cada \d+ (?:hora|horas|minuto|minutos))",
+            "", t_limpio
+        ).strip()
         return {
             "texto": contenido or texto,
             "trigger_type": "interval",
             "trigger_data": kwargs,
             "repeat": True,
+            "con_confirmacion": con_conf,
         }
 
-    # ── cron diario: "todos los días a las HH:MM"
-    m = _re.search(r"todos los días a las (\d{1,2})[:\s]?(\d{0,2})", t)
+    # cron diario
+    m = _re.search(r"todos los d(?:i|í)as a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
     if m:
         h, mi = int(m.group(1)), int(m.group(2) or 0)
-        contenido = _re.sub(r"(recuérdame|avísame|ponme.*?recordatorio|todos los días a las \d+[:\s]?\d*)", "", t).strip()
+        contenido = _re.sub(
+            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|todos los d(?:i|í)as a las \d+[:\s]?\d*)",
+            "", t_limpio
+        ).strip()
         return {
             "texto": contenido or texto,
             "trigger_type": "cron",
             "trigger_data": {"hour": h, "minute": mi},
             "repeat": True,
+            "con_confirmacion": con_conf,
         }
 
-    # ── fecha única: "mañana a las HH"
-    m = _re.search(r"mañana a las (\d{1,2})[:\s]?(\d{0,2})", t)
+    # mañana a las HH
+    m = _re.search(r"ma(?:ñ|n)ana a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
     if m:
         h, mi = int(m.group(1)), int(m.group(2) or 0)
         manana = datetime.now() + timedelta(days=1)
         run_date = manana.replace(hour=h, minute=mi, second=0, microsecond=0)
-        contenido = _re.sub(r"(recuérdame|avísame|ponme.*?recordatorio|mañana a las \d+[:\s]?\d*)", "", t).strip()
+        contenido = _re.sub(
+            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|ma(?:ñ|n)ana a las \d+[:\s]?\d*)",
+            "", t_limpio
+        ).strip()
         return {
             "texto": contenido or texto,
             "trigger_type": "date",
             "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
             "repeat": False,
+            "con_confirmacion": con_conf,
         }
 
-    return None   # no se pudo parsear automáticamente
+    # hoy a las HH
+    m = _re.search(r"(?:hoy|esta tarde|esta noche) a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        run_date = datetime.now().replace(hour=h, minute=mi, second=0, microsecond=0)
+        contenido = _re.sub(
+            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|(?:hoy|esta tarde|esta noche) a las \d+[:\s]?\d*)",
+            "", t_limpio
+        ).strip()
+        return {
+            "texto": contenido or texto,
+            "trigger_type": "date",
+            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
+            "repeat": False,
+            "con_confirmacion": con_conf,
+        }
+
+    # temporizador: "en N minutos/horas"
+    m = _re.search(r"(?:temporizador de|en)\s+(\d+)\s*(minuto|minutos|hora|horas)", t_limpio)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        delta = timedelta(hours=n) if "hora" in unit else timedelta(minutes=n)
+        run_date = datetime.now() + delta
+        contenido = _re.sub(
+            r"(recu[eé]rdame|av[ií]same|pon.*?temporizador.*?de|en \d+ (?:minuto|minutos|hora|horas))",
+            "", t_limpio
+        ).strip()
+        return {
+            "texto": contenido or f"Temporizador de {n} {'hora' if 'hora' in unit else 'minuto'}s",
+            "trigger_type": "date",
+            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
+            "repeat": False,
+            "con_confirmacion": con_conf,
+        }
+
+    # despiértame a las HH
+    m = _re.search(r"despi[eé]rtame a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        ahora = datetime.now()
+        run_date = ahora.replace(hour=h, minute=mi, second=0, microsecond=0)
+        if run_date <= ahora:
+            run_date += timedelta(days=1)
+        return {
+            "texto": "Despertador",
+            "trigger_type": "date",
+            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
+            "repeat": False,
+            "con_confirmacion": False,
+        }
+
+    return None
+FINARCHIVO
+echo "memoria.py listo."
