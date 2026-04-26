@@ -27,10 +27,13 @@ if os.path.exists(VENV_PATH):
 import webrtcvad
 from memoria import (
     init_db, init_scheduler,
-    extraer_y_guardar_perfil, perfil_como_texto,
+    extraer_y_guardar_perfil, perfil_como_texto, borrar_perfil,
     guardar_conversacion, resumir_con_llm, contexto_reciente_texto,
-    agregar_recordatorio,
+    agregar_recordatorio, cancelar_recordatorio_por_nombre,
+    listar_recordatorios_activos, obtener_recordatorios_hoy,
+    obtener_siguiente_recordatorio,
     detectar_intencion_recordatorio, parsear_recordatorio_simple,
+    detectar_con_confirmacion,
 )
 
 # ============ CONFIGURACION ============
@@ -69,6 +72,9 @@ CONFIRMACIONES = [
 # ============ ACUMULADOR DE SESION ============
 _turnos_sesion = []
 _turnos_lock   = threading.Lock()
+
+# ============ MICROFONO GLOBAL (para escuchar_confirmacion) ============
+_mic_global = None
 
 # ============ UTILIDADES ============
 
@@ -175,6 +181,223 @@ def beep(frecuencia=880, duracion_ms=120, volumen=0.4):
     guardar_wav(muestras, "/tmp/beep.wav")
     subprocess.run(["aplay", "-q", "/tmp/beep.wav"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ============ ESCUCHAR CONFIRMACION ============
+
+def escuchar_confirmacion(timeout=30):
+    """Abre el microfono hasta timeout segundos esperando respuesta del usuario."""
+    if _mic_global is None:
+        return None
+    log(f"Esperando confirmacion ({timeout}s)...")
+    beep(frecuencia=660, duracion_ms=80)
+    vad    = webrtcvad.Vad(2)
+    frames = []
+    silence_count = 0
+    grabando      = False
+    inicio        = time.time()
+
+    _mic_global.vaciar_buffer()
+
+    while time.time() - inicio < timeout:
+        chunk = _mic_global.leer()
+        if chunk is None:
+            time.sleep(0.005)
+            continue
+
+        es_voz  = vad.is_speech(chunk, SAMPLE_RATE)
+        energia = calcular_energia(chunk)
+        hay_voz = es_voz or energia > ENERGY_THRESHOLD
+
+        frames.append(chunk)
+
+        if hay_voz:
+            grabando      = True
+            silence_count = 0
+        elif grabando:
+            silence_count += 1
+
+        if grabando and silence_count > SILENCE_CHUNKS_QUERY:
+            break
+
+    if not grabando:
+        log("Sin respuesta en la confirmacion.")
+        return None
+
+    guardar_wav(frames, "/tmp/confirmacion.wav")
+    texto = transcribir("/tmp/confirmacion.wav")
+    log(f"Confirmacion escuchada: '{texto}'")
+    return texto
+
+
+# ============ COMANDOS DIRECTOS (sin LLM) ============
+
+def _calcular_expresion(texto):
+    """Evalua operaciones simples: X por Y, X entre Y, X mas Y, X menos Y."""
+    t = texto.lower()
+    patrones = [
+        (r'(\d+[\.,]?\d*)\s*(?:por|x|\*)\s*(\d+[\.,]?\d*)',   lambda a, b: a * b, "por"),
+        (r'(\d+[\.,]?\d*)\s*(?:entre|dividido|/)\s*(\d+[\.,]?\d*)', lambda a, b: a / b if b != 0 else None, "entre"),
+        (r'(\d+[\.,]?\d*)\s*(?:mas|\+)\s*(\d+[\.,]?\d*)',     lambda a, b: a + b, "mas"),
+        (r'(\d+[\.,]?\d*)\s*(?:menos|-)\s*(\d+[\.,]?\d*)',    lambda a, b: a - b, "menos"),
+    ]
+    for patron, op, nombre in patrones:
+        m = re.search(patron, t)
+        if m:
+            a = float(m.group(1).replace(',', '.'))
+            b = float(m.group(2).replace(',', '.'))
+            resultado = op(a, b)
+            if resultado is None:
+                return "No se puede dividir entre cero, señor."
+            if resultado == int(resultado):
+                resultado = int(resultado)
+            return f"{a} {nombre} {b} es {resultado}."
+    return None
+
+
+def _obtener_clima(ciudad):
+    """Consulta clima de Open-Meteo (sin API key)."""
+    try:
+        # geocoding
+        geo = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": ciudad, "count": 1, "language": "es"},
+            timeout=5
+        ).json()
+        if not geo.get("results"):
+            return f"No encontré la ciudad {ciudad}."
+        r = geo["results"][0]
+        lat, lon = r["latitude"], r["longitude"]
+        nombre_ciudad = r["name"]
+        # clima
+        clima = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat, "longitude": lon,
+                "current_weather": True,
+                "hourly": "relativehumidity_2m",
+            },
+            timeout=5
+        ).json()
+        cw   = clima["current_weather"]
+        temp = cw["temperature"]
+        viento = cw["windspeed"]
+        codigos = {
+            0: "despejado", 1: "mayormente despejado", 2: "parcialmente nublado",
+            3: "nublado", 45: "neblina", 48: "niebla con escarcha",
+            51: "llovizna ligera", 53: "llovizna moderada", 55: "llovizna densa",
+            61: "lluvia ligera", 63: "lluvia moderada", 65: "lluvia intensa",
+            71: "nieve ligera", 73: "nieve moderada", 75: "nieve intensa",
+            80: "chubascos ligeros", 81: "chubascos moderados", 82: "chubascos fuertes",
+            95: "tormenta eléctrica", 99: "tormenta con granizo",
+        }
+        desc = codigos.get(cw["weathercode"], "clima variable")
+        return f"En {nombre_ciudad}: {temp} grados, {desc}, viento a {viento} kilómetros por hora."
+    except Exception as e:
+        log(f"Error clima: {e}")
+        return "No pude obtener el clima en este momento, señor."
+
+
+def manejar_comando_directo(pregunta):
+    """
+    Intercepta comandos que no necesitan LLM.
+    Devuelve la respuesta en texto si fue manejado, None si no.
+    """
+    t = pregunta.lower().strip()
+
+    # ── HORA ──────────────────────────────────────
+    if re.search(r"qu[eé]\s+hora\s+(?:es|son)|dime\s+la\s+hora|qu[eé]\s+hora\s+tenemos", t):
+        ahora = time.strftime("%H:%M")
+        return f"Son las {ahora}, señor."
+
+    # ── FECHA ─────────────────────────────────────
+    if re.search(r"qu[eé]\s+d[ií]a\s+(?:es|estamos)|qu[eé]\s+fecha\s+(?:es|tenemos)|d[ií]me\s+la\s+fecha", t):
+        from datetime import datetime
+        dias   = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"]
+        meses  = ["enero","febrero","marzo","abril","mayo","junio",
+                  "julio","agosto","septiembre","octubre","noviembre","diciembre"]
+        hoy    = datetime.now()
+        dia_s  = dias[hoy.weekday()]
+        mes_s  = meses[hoy.month - 1]
+        return f"Hoy es {dia_s} {hoy.day} de {mes_s} de {hoy.year}, señor."
+
+    # ── RECORDATORIOS: LISTAR ─────────────────────
+    if re.search(r"qu[eé]\s+(recordatorios|avisos)\s+tengo|lista\s+de\s+recordatorios|mis\s+recordatorios", t):
+        activos = listar_recordatorios_activos()
+        if not activos:
+            return "No tiene ningún recordatorio activo, señor."
+        textos = [r["texto"] for r in activos[:5]]
+        return "Sus recordatorios: " + ". ".join(textos) + "."
+
+    # ── RECORDATORIOS: HOY ────────────────────────
+    if re.search(r"qu[eé]\s+tengo\s+hoy|recordatorios\s+de\s+hoy", t):
+        hoy_r = obtener_recordatorios_hoy()
+        if not hoy_r:
+            return "No tiene nada programado para hoy, señor."
+        partes = []
+        for r in hoy_r:
+            if "hora" in r:
+                partes.append(f"{r['texto']} a las {r['hora']}")
+            else:
+                partes.append(r["texto"])
+        return "Para hoy: " + ". ".join(partes) + "."
+
+    # ── SIGUIENTE RECORDATORIO ────────────────────
+    if re.search(r"qu[eé]\s+sigue\s+(?:ahora|después)|pr[oó]ximo\s+recordatorio|siguiente\s+aviso", t):
+        sig = obtener_siguiente_recordatorio()
+        if not sig:
+            return "No hay ningún próximo recordatorio programado, señor."
+        cuando = sig["cuando"].strftime("%H:%M")
+        job_id = sig["job_id"].replace("reminder_", "")
+        # buscar texto en activos
+        activos = listar_recordatorios_activos()
+        texto_r = next((r["texto"] for r in activos if str(r["id"]) == job_id), "un recordatorio")
+        return f"Lo siguiente es '{texto_r}' a las {cuando}."
+
+    # ── CANCELAR RECORDATORIO POR NOMBRE ─────────
+    m = re.search(r"cancela\s+(?:el\s+)?recordatorio\s+(?:de\s+)?(.+)", t)
+    if m:
+        nombre = m.group(1).strip().rstrip(".,")
+        ok = cancelar_recordatorio_por_nombre(nombre)
+        if ok:
+            return f"Recordatorio de {nombre} cancelado, señor."
+        return f"No encontré ningún recordatorio llamado {nombre}, señor."
+
+    # ── PERFIL: VER ───────────────────────────────
+    if re.search(r"qu[eé]\s+sabes\s+de\s+m[ií]|mi\s+perfil|qu[eé]\s+datos\s+tienes", t):
+        perfil = perfil_como_texto()
+        if not perfil:
+            return "No tengo ningún dato suyo guardado, señor."
+        return perfil.replace("Datos del usuario:\n", "Lo que sé de usted: ").replace("\n", ". ")
+
+    # ── PERFIL: BORRAR ────────────────────────────
+    if re.search(r"olvida\s+(?:lo\s+que\s+sabes\s+de\s+m[ií]|mis\s+datos|mi\s+perfil)|borra\s+(?:mi\s+)?perfil", t):
+        borrar_perfil()
+        return "Perfil borrado, señor. Empezamos de cero."
+
+    # ── APAGADO ───────────────────────────────────
+    if re.search(r"^(ap[áa]gate|cierra|salir|apaga|hasta\s+luego|adi[oó]s)$", t):
+        hablar("Hasta luego, señor.")
+        cerrar_sesion_y_guardar()
+        sys.exit(0)
+
+    # ── CALCULADORA ──────────────────────────────
+    if re.search(r"cu[áa]nto\s+es|cu[áa]nto\s+da|calcula|cuanto|cuánto", t):
+        resultado = _calcular_expresion(t)
+        if resultado:
+            return resultado
+
+    # ── CLIMA ─────────────────────────────────────
+    if re.search(r"qu[eé]\s+tiempo\s+hace|c[oó]mo\s+est[aá]\s+el\s+tiempo|clima\s+(?:en|de)|temperatura\s+(?:en|de)", t):
+        m = re.search(r"(?:clima|tiempo|temperatura)\s+(?:en|de)\s+(.+)", t)
+        if m:
+            ciudad = m.group(1).strip().rstrip(".,?")
+        else:
+            from memoria import obtener_dato
+            ciudad = obtener_dato("ciudad") or "Bogotá"
+        return _obtener_clima(ciudad)
+
+    return None  # no fue comando directo
 
 
 # ============ SYSTEM PROMPT CON MEMORIA ============
@@ -440,18 +663,25 @@ def manejar_recordatorio(pregunta):
     if not detectar_intencion_recordatorio(pregunta):
         return False
 
-    datos = parsear_recordatorio_simple(pregunta)
+    con_conf = detectar_con_confirmacion(pregunta)
+    datos    = parsear_recordatorio_simple(pregunta)
 
     if not datos:
         datos = _parsear_recordatorio_via_llm(pregunta)
 
     if datos:
+        # si parsear_recordatorio_simple ya puso con_confirmacion, respetarlo
+        # si vino del LLM, inyectarlo
+        if "con_confirmacion" not in datos:
+            datos["con_confirmacion"] = con_conf
+
         try:
             rid = agregar_recordatorio(
                 datos["texto"],
                 datos["trigger_type"],
                 datos["trigger_data"],
                 datos.get("repeat", False),
+                datos.get("con_confirmacion", False),
             )
             tipo_msg = {
                 "date":     "para la hora indicada",
@@ -461,13 +691,14 @@ def manejar_recordatorio(pregunta):
                     "hora" if "hours" in datos["trigger_data"] else "minuto",
                 ),
             }.get(datos["trigger_type"], "")
-            hablar("Listo, senor. Recordatorio agendado {}.".format(tipo_msg))
-            log("Recordatorio #{} creado: {}".format(rid, datos))
+            conf_msg = " Con confirmación." if datos.get("con_confirmacion") else ""
+            hablar(f"Listo, señor. Recordatorio agendado {tipo_msg}.{conf_msg}")
+            log(f"Recordatorio #{rid} creado: {datos}")
         except Exception as e:
             log(f"Error agendando recordatorio: {e}")
-            hablar("Hubo un problema agendando el recordatorio, senor.")
+            hablar("Hubo un problema agendando el recordatorio, señor.")
     else:
-        hablar("No entendi bien el recordatorio, senor. Digame hora y que debo recordarle.")
+        hablar("No entendí bien el recordatorio, señor. Dígame hora y qué debo recordarle.")
 
     return True
 
@@ -495,6 +726,8 @@ def cerrar_sesion_y_guardar():
 # ============ BUCLE PRINCIPAL ============
 
 def main():
+    global _mic_global
+
     init_db()
 
     if not iniciar_servidor():
@@ -502,9 +735,13 @@ def main():
 
     mic = None
     try:
-        mic = Microfono()
-        init_scheduler(hablar)
-        hablar("Hola. Soy Nina, tu asistente. Llamame cuando me necesites.")
+        mic          = Microfono()
+        _mic_global  = mic
+
+        # init_scheduler recibe hablar y escuchar_confirmacion
+        init_scheduler(hablar, escuchar_confirmacion)
+
+        hablar("Hola. Soy Nina, tu asistente. Llámame cuando me necesites.")
 
         while True:
             if detectar_wake_word(mic):
@@ -516,18 +753,28 @@ def main():
                 log(f"Usuario: {pregunta}")
 
                 if not pregunta or len(pregunta.strip()) < 3:
-                    hablar("No te escuche bien, senor. Intente de nuevo.")
+                    hablar("No te escuché bien, señor. Intente de nuevo.")
                     time.sleep(0.8)
                     mic.vaciar_buffer()
                     continue
 
                 extraer_y_guardar_perfil(pregunta)
 
+                # ── 1. COMANDOS DIRECTOS (sin LLM) ──────────────
+                respuesta_directa = manejar_comando_directo(pregunta)
+                if respuesta_directa:
+                    hablar(respuesta_directa)
+                    time.sleep(0.8)
+                    mic.vaciar_buffer()
+                    continue
+
+                # ── 2. RECORDATORIOS ─────────────────────────────
                 if manejar_recordatorio(pregunta):
                     time.sleep(0.8)
                     mic.vaciar_buffer()
                     continue
 
+                # ── 3. LLM ───────────────────────────────────────
                 log("Pensando...")
                 respuesta = consultar_qwen(pregunta)
 
@@ -543,7 +790,7 @@ def main():
                             target=cerrar_sesion_y_guardar, daemon=True
                         ).start()
                 else:
-                    hablar("Lo siento, senor. No pude procesar eso en este momento.")
+                    hablar("Lo siento, señor. No pude procesar eso en este momento.")
 
                 time.sleep(0.8)
                 mic.vaciar_buffer()
@@ -551,7 +798,7 @@ def main():
     except KeyboardInterrupt:
         log("Deteniendo asistente...")
         cerrar_sesion_y_guardar()
-        hablar("Hasta luego, senor.")
+        hablar("Hasta luego, señor.")
     finally:
         if mic:
             mic.cerrar()
