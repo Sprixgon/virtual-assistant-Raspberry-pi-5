@@ -1,4 +1,3 @@
-cat > ~/asistente_voz.py << 'FINARCHIVO'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Asistente Nina - Raspberry Pi 5 (4GB)
@@ -33,7 +32,7 @@ from memoria import (
     listar_recordatorios_activos, obtener_recordatorios_hoy,
     obtener_siguiente_recordatorio,
     detectar_intencion_recordatorio, parsear_recordatorio_simple,
-    detectar_con_confirmacion,
+    detectar_con_confirmacion, obtener_dato,
 )
 
 # ============ CONFIGURACION ============
@@ -69,12 +68,20 @@ CONFIRMACIONES = [
     "A sus ordenes, señor.",
 ]
 
-# ============ ACUMULADOR DE SESION ============
-_turnos_sesion = []
-_turnos_lock   = threading.Lock()
+# ============ ESTADO GLOBAL ============
+_turnos_sesion    = []
+_turnos_lock      = threading.Lock()
+_mic_global       = None
+_mic_lock         = threading.Lock()       # evita colision scheduler vs bucle principal
+_guardando_sesion = False                  # evita threads duplicados de guardado
 
-# ============ MICROFONO GLOBAL (para escuchar_confirmacion) ============
-_mic_global = None
+# ============ CACHE DE SYSTEM PROMPT ============
+_prompt_cache      = {"texto": "", "ts": 0.0}
+_PROMPT_CACHE_TTL  = 60.0   # segundos
+
+# ============ BEEP PRE-GENERADO (cache en memoria) ============
+_beep_cache: dict[tuple, bytes] = {}   # (frecuencia, duracion_ms, veces) -> PCM bytes
+
 
 # ============ UTILIDADES ============
 
@@ -156,8 +163,11 @@ def transcribir(archivo):
 # ============ TTS + BEEP ============
 
 def hablar(texto):
+    import signal
     texto = limpiar_texto_tts(texto)
     log(f"Nina: {texto}")
+    if _mic_global and _mic_global.proceso:
+        _mic_global.proceso.send_signal(signal.SIGSTOP)
     subprocess.run(
         ["pico2wave", "-l", "es-ES", "-w", "/tmp/respuesta.wav", texto],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -166,255 +176,443 @@ def hablar(texto):
         ["aplay", "-q", "/tmp/respuesta.wav"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
+    if _mic_global and _mic_global.proceso:
+        _mic_global.proceso.send_signal(signal.SIGCONT)
     time.sleep(0.3)
 
 
-def beep(frecuencia=880, duracion_ms=120, volumen=0.4):
+def _generar_pcm_beep(frecuencia: int, duracion_ms: int, volumen: float) -> bytes:
+    """Genera las muestras PCM de un beep simple. Resultado cacheado."""
+    key = (frecuencia, duracion_ms)
+    if key in _beep_cache:
+        return _beep_cache[key]
+
     num_muestras  = int(SAMPLE_RATE * duracion_ms / 1000)
     fade_muestras = int(SAMPLE_RATE * 0.01)
-    muestras = []
+    buf = bytearray(num_muestras * 2)
     for i in range(num_muestras):
         fade = min(i, num_muestras - i, fade_muestras)
         amp  = volumen * min(fade / fade_muestras, 1.0)
         val  = int(amp * 32767 * math.sin(2 * math.pi * frecuencia * i / SAMPLE_RATE))
-        muestras.append(struct.pack('<h', val))
-    guardar_wav(muestras, "/tmp/beep.wav")
+        struct.pack_into('<h', buf, i * 2, val)
+
+    data = bytes(buf)
+    _beep_cache[key] = data
+    return data
+
+
+def beep(frecuencia: int = 880, duracion_ms: int = 120, volumen: float = 0.4,
+         veces: int = 1, pausa_ms: int = 120):
+    """
+    Reproduce N beeps.
+    - veces=1  → aviso normal
+    - veces=2  → aviso importante
+    pausa_ms es el silencio entre beeps cuando veces>1.
+    """
+    pcm = _generar_pcm_beep(frecuencia, duracion_ms, volumen)
+
+    if veces == 1:
+        # Caso más común: escribe y reproduce directamente sin bucle extra
+        guardar_wav([pcm], "/tmp/beep.wav")
+        subprocess.run(["aplay", "-q", "/tmp/beep.wav"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+    # Múltiples beeps: construye un único WAV con silencios intercalados
+    silencio = bytes(int(SAMPLE_RATE * pausa_ms / 1000) * 2)
+    frames = []
+    for i in range(veces):
+        frames.append(pcm)
+        if i < veces - 1:
+            frames.append(silencio)
+
+    guardar_wav(frames, "/tmp/beep.wav")
     subprocess.run(["aplay", "-q", "/tmp/beep.wav"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def aviso(texto: str, importante: bool = False):
+    """
+    Secuencia estándar para recordatorios y alertas:
+      1. Beep (1 = normal, 2 = importante)
+      2. Pausa 0.5 s
+      3. Voz
+    """
+    beep(veces=2 if importante else 1)
+    time.sleep(0.5)
+    hablar(texto)
 
 
 # ============ ESCUCHAR CONFIRMACION ============
 
 def escuchar_confirmacion(timeout=30):
-    """Abre el microfono hasta timeout segundos esperando respuesta del usuario."""
+    """Abre el microfono hasta timeout segundos esperando respuesta.
+    Usa lock para no colisionar con el bucle principal."""
     if _mic_global is None:
         return None
-    log(f"Esperando confirmacion ({timeout}s)...")
-    beep(frecuencia=660, duracion_ms=80)
-    vad    = webrtcvad.Vad(2)
-    frames = []
-    silence_count = 0
-    grabando      = False
-    inicio        = time.time()
 
-    _mic_global.vaciar_buffer()
-
-    while time.time() - inicio < timeout:
-        chunk = _mic_global.leer()
-        if chunk is None:
-            time.sleep(0.005)
-            continue
-
-        es_voz  = vad.is_speech(chunk, SAMPLE_RATE)
-        energia = calcular_energia(chunk)
-        hay_voz = es_voz or energia > ENERGY_THRESHOLD
-
-        frames.append(chunk)
-
-        if hay_voz:
-            grabando      = True
-            silence_count = 0
-        elif grabando:
-            silence_count += 1
-
-        if grabando and silence_count > SILENCE_CHUNKS_QUERY:
-            break
-
-    if not grabando:
-        log("Sin respuesta en la confirmacion.")
+    acquired = _mic_lock.acquire(blocking=False)
+    if not acquired:
+        log("Microfono ocupado, omitiendo confirmacion.")
         return None
 
-    guardar_wav(frames, "/tmp/confirmacion.wav")
-    texto = transcribir("/tmp/confirmacion.wav")
-    log(f"Confirmacion escuchada: '{texto}'")
-    return texto
+    try:
+        log(f"Esperando confirmacion ({timeout}s)...")
+        beep(frecuencia=660, duracion_ms=80)
+        vad    = webrtcvad.Vad(2)
+        frames = []
+        silence_count = 0
+        grabando      = False
+        inicio        = time.time()
+
+        _mic_global.vaciar_buffer()
+
+        while time.time() - inicio < timeout:
+            chunk = _mic_global.leer()
+            if chunk is None:
+                time.sleep(0.005)
+                continue
+
+            es_voz  = vad.is_speech(chunk, SAMPLE_RATE)
+            energia = calcular_energia(chunk)
+            hay_voz = es_voz or energia > ENERGY_THRESHOLD
+
+            frames.append(chunk)
+
+            if hay_voz:
+                grabando      = True
+                silence_count = 0
+            elif grabando:
+                silence_count += 1
+
+            if grabando and silence_count > SILENCE_CHUNKS_QUERY:
+                break
+
+        if not grabando:
+            log("Sin respuesta en la confirmacion.")
+            return None
+
+        guardar_wav(frames, "/tmp/confirmacion.wav")
+        texto = transcribir("/tmp/confirmacion.wav")
+        log(f"Confirmacion escuchada: '{texto}'")
+        return texto
+    finally:
+        _mic_lock.release()
 
 
-# ============ COMANDOS DIRECTOS (sin LLM) ============
+# ============ NIVEL 1: RECONOCIMIENTO HIBRIDO RAPIDO (sin IA) ============
+#
+# Arquitectura:
+#   normalizar(texto) → str sin tildes, sin puntuacion, minusculas
+#   tiene(palabras)   → True si alguna palabra clave esta en el texto normalizado
+#   CMD_TABLE         → tabla declarativa: (tags_requeridos, tags_exclusion, handler)
+#
+# Agregar un comando nuevo = agregar una fila a CMD_TABLE. Sin tocar la logica.
 
-def _calcular_expresion(texto):
-    """Evalua operaciones simples: X por Y, X entre Y, X mas Y, X menos Y."""
-    t = texto.lower()
+import unicodedata
+
+# ── tabla de sinonimos / alias ────────────────────────────────────────────────
+# Cada grupo mapea palabras equivalentes a un TAG canonico.
+# normalizar() reemplaza cada sinonimo por su TAG antes de evaluar CMD_TABLE.
+_SINONIMOS: list[tuple[str, set[str]]] = [
+    # TAG          → palabras que se convierten en ese tag
+    ("TAG_HORA",   {"hora", "horas", "tiempo", "reloj"}),
+    ("TAG_FECHA",  {"fecha", "dia", "dias", "hoy", "semana", "mes"}),
+    ("TAG_CLIMA",  {"clima", "temperatura", "calor", "frio", "lluvia",
+                    "grados", "tiempo", "nublado", "nubla", "sol", "soleado",
+                    "llueve", "lloviendo", "viento", "ventoso", "humedo"}),
+    ("TAG_CALC",   {"calcula", "calculo", "cuanto", "cuantos", "suma",
+                    "resta", "multiplica", "divide", "resultado"}),
+    # Intención de CREAR un recordatorio (verbos compuestos que whisper transcribe juntos)
+    ("TAG_INTENT_REC", {"recuerdame", "recuerda", "avisame", "avisa",
+                        "ponme", "agendame", "agenda", "despiertame",
+                        "temporizador", "alarma"}),
+    # Ver / consultar recordatorios existentes
+    ("TAG_REC_VER",   {"recordatorio", "recordatorios", "aviso", "avisos",
+                       "alarma", "alarmas", "pendiente", "pendientes"}),
+    ("TAG_HOY",    {"hoy", "pendiente", "pendientes", "programado"}),
+    ("TAG_SIGUIENTE", {"siguiente", "proximo", "proximamente", "sigue", "despues"}),
+    ("TAG_CANCELA",   {"cancela", "cancelar", "borra", "borrar", "elimina",
+                       "eliminar", "quita", "quitar"}),
+    ("TAG_PERFIL", {"perfil", "datos", "sabes", "sabe", "tengo", "guardado"}),
+    ("TAG_APAGAR", {"apaga", "apagate", "cierra", "cierre", "salir", "adios",
+                    "chao", "hasta", "luego", "bye"}),
+]
+
+# Pre-compilar: lista de (tag, frozenset) para iterar rapido
+_SINO_COMPILED: list[tuple[str, frozenset]] = [
+    (tag, frozenset(palabras)) for tag, palabras in _SINONIMOS
+]
+
+
+def _normalizar(texto: str) -> str:
+    """
+    Minusculas → quita tildes/diacriticos → quita puntuacion → colapsa espacios.
+    No usa regex para ser mas rapido en textos cortos.
+    """
+    # minusculas + quitar diacriticos (NFD separa base+acento, luego filtra Mn)
+    nfkd = unicodedata.normalize("NFD", texto.lower())
+    sin_tildes = "".join(c for c in nfkd if unicodedata.category(c) != "Mn")
+    # quitar puntuacion basica sin regex
+    for ch in "¿?¡!.,;:\"'()[]{}":
+        sin_tildes = sin_tildes.replace(ch, " ")
+    return " ".join(sin_tildes.split())   # colapsa espacios multiples
+
+
+def _taggear(texto_norm: str) -> frozenset[str]:
+    """Convierte el texto normalizado en un set de TAGs canonicos presentes."""
+    palabras = set(texto_norm.split())
+    tags: set[str] = set()
+    for tag, sinonimos in _SINO_COMPILED:
+        if palabras & sinonimos:   # interseccion O(min(len)) via hash
+            tags.add(tag)
+    return frozenset(tags)
+
+
+def _tiene(tags: frozenset, *requeridos: str) -> bool:
+    """True si TODOS los tags requeridos estan presentes."""
+    return all(t in tags for t in requeridos)
+
+
+def _tiene_alguno(tags: frozenset, *opciones: str) -> bool:
+    """True si AL MENOS UNO de los tags esta presente."""
+    return any(t in tags for t in opciones)
+
+
+# ── calculadora ───────────────────────────────────────────────────────────────
+
+def _calcular_expresion(texto_norm: str):
+    """Opera sobre texto ya normalizado (sin tildes, minusculas)."""
     patrones = [
-        (r'(\d+[\.,]?\d*)\s*(?:por|x|\*)\s*(\d+[\.,]?\d*)',   lambda a, b: a * b, "por"),
-        (r'(\d+[\.,]?\d*)\s*(?:entre|dividido|/)\s*(\d+[\.,]?\d*)', lambda a, b: a / b if b != 0 else None, "entre"),
-        (r'(\d+[\.,]?\d*)\s*(?:mas|\+)\s*(\d+[\.,]?\d*)',     lambda a, b: a + b, "mas"),
-        (r'(\d+[\.,]?\d*)\s*(?:menos|-)\s*(\d+[\.,]?\d*)',    lambda a, b: a - b, "menos"),
+        (r'(\d+[\.,]?\d*)\s*(?:por|x|multiplicado)\s*(\d+[\.,]?\d*)',  lambda a,b: a*b,            "por"),
+        (r'(\d+[\.,]?\d*)\s*(?:entre|dividido|sobre)\s*(\d+[\.,]?\d*)', lambda a,b: a/b if b else None, "entre"),
+        (r'(\d+[\.,]?\d*)\s*(?:mas|sumado)\s*(\d+[\.,]?\d*)',           lambda a,b: a+b,            "mas"),
+        (r'(\d+[\.,]?\d*)\s*(?:menos|restado)\s*(\d+[\.,]?\d*)',        lambda a,b: a-b,            "menos"),
+        (r'(\d+[\.,]?\d*)\s*%\s*(?:de|del)\s*(\d+[\.,]?\d*)',           lambda a,b: b*a/100,        "porciento de"),
     ]
     for patron, op, nombre in patrones:
-        m = re.search(patron, t)
+        m = re.search(patron, texto_norm)
         if m:
-            a = float(m.group(1).replace(',', '.'))
-            b = float(m.group(2).replace(',', '.'))
-            resultado = op(a, b)
-            if resultado is None:
-                return "No se puede dividir entre cero, señor."
-            if resultado == int(resultado):
-                resultado = int(resultado)
-            return f"{a} {nombre} {b} es {resultado}."
+            try:
+                a = float(m.group(1).replace(',', '.'))
+                b = float(m.group(2).replace(',', '.'))
+                resultado = op(a, b)
+                if resultado is None:
+                    return "No se puede dividir entre cero, senor."
+                resultado = int(resultado) if resultado == int(resultado) else round(resultado, 4)
+                return f"{a} {nombre} {b} es {resultado}."
+            except Exception:
+                pass
     return None
 
 
-def _obtener_clima(ciudad):
-    """Consulta clima de Open-Meteo (sin API key)."""
+# ── clima ─────────────────────────────────────────────────────────────────────
+
+_CODIGOS_CLIMA = {
+    0: "despejado", 1: "mayormente despejado", 2: "parcialmente nublado",
+    3: "nublado", 45: "neblina", 51: "llovizna ligera",
+    61: "lluvia ligera", 63: "lluvia moderada", 65: "lluvia intensa",
+    80: "chubascos ligeros", 81: "chubascos moderados", 95: "tormenta electrica",
+}
+
+def _obtener_clima_async(ciudad, resultado_ref):
     try:
-        # geocoding
         geo = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": ciudad, "count": 1, "language": "es"},
-            timeout=5
+            timeout=4
         ).json()
         if not geo.get("results"):
-            return f"No encontré la ciudad {ciudad}."
-        r = geo["results"][0]
-        lat, lon = r["latitude"], r["longitude"]
+            resultado_ref[0] = f"No encontre la ciudad {ciudad}."
+            return
+        r             = geo["results"][0]
+        lat, lon      = r["latitude"], r["longitude"]
         nombre_ciudad = r["name"]
-        # clima
-        clima = requests.get(
+        cw = requests.get(
             "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": lat, "longitude": lon,
-                "current_weather": True,
-                "hourly": "relativehumidity_2m",
-            },
-            timeout=5
-        ).json()
-        cw   = clima["current_weather"]
-        temp = cw["temperature"]
-        viento = cw["windspeed"]
-        codigos = {
-            0: "despejado", 1: "mayormente despejado", 2: "parcialmente nublado",
-            3: "nublado", 45: "neblina", 48: "niebla con escarcha",
-            51: "llovizna ligera", 53: "llovizna moderada", 55: "llovizna densa",
-            61: "lluvia ligera", 63: "lluvia moderada", 65: "lluvia intensa",
-            71: "nieve ligera", 73: "nieve moderada", 75: "nieve intensa",
-            80: "chubascos ligeros", 81: "chubascos moderados", 82: "chubascos fuertes",
-            95: "tormenta eléctrica", 99: "tormenta con granizo",
-        }
-        desc = codigos.get(cw["weathercode"], "clima variable")
-        return f"En {nombre_ciudad}: {temp} grados, {desc}, viento a {viento} kilómetros por hora."
+            params={"latitude": lat, "longitude": lon, "current_weather": True},
+            timeout=4
+        ).json()["current_weather"]
+        desc = _CODIGOS_CLIMA.get(cw["weathercode"], "clima variable")
+        resultado_ref[0] = (
+            f"En {nombre_ciudad}: {cw['temperature']} grados, {desc}, "
+            f"viento a {cw['windspeed']} kilometros por hora."
+        )
     except Exception as e:
         log(f"Error clima: {e}")
-        return "No pude obtener el clima en este momento, señor."
+        resultado_ref[0] = "No pude obtener el clima en este momento, senor."
 
 
-def manejar_comando_directo(pregunta):
-    """
-    Intercepta comandos que no necesitan LLM.
-    Devuelve la respuesta en texto si fue manejado, None si no.
-    """
-    t = pregunta.lower().strip()
+def _obtener_clima(ciudad: str) -> str:
+    resultado = [None]
+    t = threading.Thread(target=_obtener_clima_async, args=(ciudad, resultado), daemon=True)
+    t.start()
+    t.join(timeout=9)
+    return resultado[0] or "No pude obtener el clima, senor. Verifique la conexion."
 
-    # ── HORA ──────────────────────────────────────
-    if re.search(r"qu[eé]\s+hora\s+(?:es|son)|dime\s+la\s+hora|qu[eé]\s+hora\s+tenemos", t):
-        ahora = time.strftime("%H:%M")
-        return f"Son las {ahora}, señor."
 
-    # ── FECHA ─────────────────────────────────────
-    if re.search(r"qu[eé]\s+d[ií]a\s+(?:es|estamos)|qu[eé]\s+fecha\s+(?:es|tenemos)|d[ií]me\s+la\s+fecha", t):
-        from datetime import datetime
-        dias   = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"]
-        meses  = ["enero","febrero","marzo","abril","mayo","junio",
-                  "julio","agosto","septiembre","octubre","noviembre","diciembre"]
-        hoy    = datetime.now()
-        dia_s  = dias[hoy.weekday()]
-        mes_s  = meses[hoy.month - 1]
-        return f"Hoy es {dia_s} {hoy.day} de {mes_s} de {hoy.year}, señor."
-
-    # ── RECORDATORIOS: LISTAR ─────────────────────
-    if re.search(r"qu[eé]\s+(recordatorios|avisos)\s+tengo|lista\s+de\s+recordatorios|mis\s+recordatorios", t):
-        activos = listar_recordatorios_activos()
-        if not activos:
-            return "No tiene ningún recordatorio activo, señor."
-        textos = [r["texto"] for r in activos[:5]]
-        return "Sus recordatorios: " + ". ".join(textos) + "."
-
-    # ── RECORDATORIOS: HOY ────────────────────────
-    if re.search(r"qu[eé]\s+tengo\s+hoy|recordatorios\s+de\s+hoy", t):
-        hoy_r = obtener_recordatorios_hoy()
-        if not hoy_r:
-            return "No tiene nada programado para hoy, señor."
-        partes = []
-        for r in hoy_r:
-            if "hora" in r:
-                partes.append(f"{r['texto']} a las {r['hora']}")
-            else:
-                partes.append(r["texto"])
-        return "Para hoy: " + ". ".join(partes) + "."
-
-    # ── SIGUIENTE RECORDATORIO ────────────────────
-    if re.search(r"qu[eé]\s+sigue\s+(?:ahora|después)|pr[oó]ximo\s+recordatorio|siguiente\s+aviso", t):
-        sig = obtener_siguiente_recordatorio()
-        if not sig:
-            return "No hay ningún próximo recordatorio programado, señor."
-        cuando = sig["cuando"].strftime("%H:%M")
-        job_id = sig["job_id"].replace("reminder_", "")
-        # buscar texto en activos
-        activos = listar_recordatorios_activos()
-        texto_r = next((r["texto"] for r in activos if str(r["id"]) == job_id), "un recordatorio")
-        return f"Lo siguiente es '{texto_r}' a las {cuando}."
-
-    # ── CANCELAR RECORDATORIO POR NOMBRE ─────────
-    m = re.search(r"cancela\s+(?:el\s+)?recordatorio\s+(?:de\s+)?(.+)", t)
+def _ciudad_desde_texto(texto_norm: str) -> str:
+    """Extrae ciudad del texto o usa la guardada en perfil."""
+    m = re.search(r'(?:clima|tiempo|temperatura|calor|frio|grados)\s+(?:en|de)\s+(\w+(?:\s+\w+)?)', texto_norm)
     if m:
-        nombre = m.group(1).strip().rstrip(".,")
-        ok = cancelar_recordatorio_por_nombre(nombre)
-        if ok:
-            return f"Recordatorio de {nombre} cancelado, señor."
-        return f"No encontré ningún recordatorio llamado {nombre}, señor."
-
-    # ── PERFIL: VER ───────────────────────────────
-    if re.search(r"qu[eé]\s+sabes\s+de\s+m[ií]|mi\s+perfil|qu[eé]\s+datos\s+tienes", t):
-        perfil = perfil_como_texto()
-        if not perfil:
-            return "No tengo ningún dato suyo guardado, señor."
-        return perfil.replace("Datos del usuario:\n", "Lo que sé de usted: ").replace("\n", ". ")
-
-    # ── PERFIL: BORRAR ────────────────────────────
-    if re.search(r"olvida\s+(?:lo\s+que\s+sabes\s+de\s+m[ií]|mis\s+datos|mi\s+perfil)|borra\s+(?:mi\s+)?perfil", t):
-        borrar_perfil()
-        return "Perfil borrado, señor. Empezamos de cero."
-
-    # ── APAGADO ───────────────────────────────────
-    if re.search(r"^(ap[áa]gate|cierra|salir|apaga|hasta\s+luego|adi[oó]s)$", t):
-        hablar("Hasta luego, señor.")
-        cerrar_sesion_y_guardar()
-        sys.exit(0)
-
-    # ── CALCULADORA ──────────────────────────────
-    if re.search(r"cu[áa]nto\s+es|cu[áa]nto\s+da|calcula|cuanto|cuánto", t):
-        resultado = _calcular_expresion(t)
-        if resultado:
-            return resultado
-
-    # ── CLIMA ─────────────────────────────────────
-    if re.search(r"qu[eé]\s+tiempo\s+hace|c[oó]mo\s+est[aá]\s+el\s+tiempo|clima\s+(?:en|de)|temperatura\s+(?:en|de)", t):
-        m = re.search(r"(?:clima|tiempo|temperatura)\s+(?:en|de)\s+(.+)", t)
-        if m:
-            ciudad = m.group(1).strip().rstrip(".,?")
-        else:
-            from memoria import obtener_dato
-            ciudad = obtener_dato("ciudad") or "Bogotá"
-        return _obtener_clima(ciudad)
-
-    return None  # no fue comando directo
+        return m.group(1).strip()
+    return obtener_dato("ciudad") or "Bogota"
 
 
-# ============ SYSTEM PROMPT CON MEMORIA ============
+# ── tabla de comandos (declarativa) ──────────────────────────────────────────
+#
+# Cada entrada: (tags_requeridos_tuple, handler_fn)
+# El primer match gana. El handler recibe (texto_norm, tags).
+# Orden importa: los mas especificos van primero.
+
+def _cmd_hora(t, tags):
+    return f"Son las {time.strftime('%H:%M')}, senor."
+
+def _cmd_fecha(t, tags):
+    from datetime import datetime as _dt
+    dias  = ["lunes","martes","miercoles","jueves","viernes","sabado","domingo"]
+    meses = ["enero","febrero","marzo","abril","mayo","junio",
+             "julio","agosto","septiembre","octubre","noviembre","diciembre"]
+    hoy = _dt.now()
+    return f"Hoy es {dias[hoy.weekday()]} {hoy.day} de {meses[hoy.month-1]} de {hoy.year}, senor."
+
+def _cmd_rec_listar(t, tags):
+    activos = listar_recordatorios_activos()
+    if not activos:
+        return "No tiene ningun recordatorio activo, senor."
+    textos = [r["texto"] for r in activos[:5]]
+    return "Sus recordatorios: " + ". ".join(textos) + "."
+
+def _cmd_rec_hoy(t, tags):
+    hoy_r = obtener_recordatorios_hoy()
+    if not hoy_r:
+        return "No tiene nada programado para hoy, senor."
+    partes = [
+        f"{r['texto']} a las {r['hora']}" if "hora" in r else r["texto"]
+        for r in hoy_r
+    ]
+    return "Para hoy: " + ". ".join(partes) + "."
+
+def _cmd_rec_siguiente(t, tags):
+    sig = obtener_siguiente_recordatorio()
+    if not sig:
+        return "No hay ningun proximo recordatorio programado, senor."
+    cuando  = sig["cuando"].strftime("%H:%M")
+    job_id  = sig["job_id"].replace("reminder_", "")
+    activos = listar_recordatorios_activos()
+    texto_r = next((r["texto"] for r in activos if str(r["id"]) == job_id), "un recordatorio")
+    return f"Lo siguiente es '{texto_r}' a las {cuando}."
+
+def _cmd_rec_cancelar(t, tags):
+    # Extrae el nombre despues de "cancela/borra ... recordatorio ... de ..."
+    m = re.search(
+        r'(?:cancela|cancelar|borra|borrar|elimina|eliminar|quita|quitar)'
+        r'\s+(?:el\s+)?(?:recordatorio|aviso|alarma)\s+(?:de\s+)?(.+)', t
+    )
+    if not m:
+        return "Digame que recordatorio cancelar, senor."
+    nombre = m.group(1).strip().rstrip(".,")
+    ok = cancelar_recordatorio_por_nombre(nombre)
+    return (f"Recordatorio de {nombre} cancelado, senor." if ok
+            else f"No encontre ningun recordatorio llamado {nombre}, senor.")
+
+def _cmd_perfil_ver(t, tags):
+    perfil = perfil_como_texto()
+    if not perfil:
+        return "No tengo ningun dato suyo guardado, senor."
+    return perfil.replace("Datos del usuario:\n", "Lo que se de usted: ").replace("\n", ". ")
+
+def _cmd_perfil_borrar(t, tags):
+    borrar_perfil()
+    _prompt_cache["ts"] = 0.0
+    return "Perfil borrado, senor. Empezamos de cero."
+
+def _cmd_apagar(t, tags):
+    hablar("Hasta luego, senor.")
+    cerrar_sesion_y_guardar()
+    sys.exit(0)
+
+def _cmd_calc(t, tags):
+    return _calcular_expresion(t)   # None si no encuentra numeros
+
+def _cmd_clima(t, tags):
+    ciudad = _ciudad_desde_texto(t)
+    return _obtener_clima(ciudad)
+
+
+# (tags_requeridos, handler)
+# Orden: mas especifico primero para evitar falsos positivos
+_CMD_TABLE: list[tuple[tuple, object]] = [
+    # ── intención de CREAR recordatorio → sale del cmd directo hacia manejar_recordatorio ──
+    # Retorna None explicitamente para que el bucle principal lo pase al modulo de recordatorios
+    (("TAG_INTENT_REC",), lambda t, tags: None),
+    # ── consultas de recordatorios existentes (mas especificos primero) ──
+    (("TAG_CANCELA", "TAG_REC_VER"),   _cmd_rec_cancelar),
+    (("TAG_REC_VER", "TAG_SIGUIENTE"), _cmd_rec_siguiente),
+    (("TAG_REC_VER", "TAG_HOY"),       _cmd_rec_hoy),
+    (("TAG_REC_VER",),                 _cmd_rec_listar),
+    # ── perfil ──
+    (("TAG_PERFIL", "TAG_CANCELA"),    _cmd_perfil_borrar),
+    (("TAG_PERFIL",),                  _cmd_perfil_ver),
+    # ── tiempo / hora / fecha ──
+    # TAG_CLIMA y TAG_HORA comparten "tiempo": si hay "grados/calor/frio/lluvia"
+    # tambien esta TAG_CLIMA → clima gana por posicion
+    (("TAG_CLIMA",),  _cmd_clima),
+    (("TAG_HORA",),   _cmd_hora),
+    (("TAG_FECHA",),  _cmd_fecha),
+    # ── calculadora ──
+    (("TAG_CALC",),   _cmd_calc),
+    # ── apagado ──
+    (("TAG_APAGAR",), _cmd_apagar),
+]
+
+
+def manejar_comando_directo(pregunta: str):
+    """
+    Nivel 1 de reconocimiento hibrido: rapido, sin IA.
+    1. Normaliza (minusculas + sin tildes + sin puntuacion)
+    2. Convierte a TAGs canonicos
+    3. Recorre CMD_TABLE y ejecuta el primer handler que haga match
+    Retorna str con la respuesta, o None si ningun comando aplica.
+    """
+    t    = _normalizar(pregunta)
+    tags = _taggear(t)
+
+    log(f"[CMD] norm='{t}'  tags={sorted(tags)}")
+
+    for requeridos, handler in _CMD_TABLE:
+        if _tiene(tags, *requeridos):
+            resultado = handler(t, tags)
+            if resultado is not None:   # calc puede devolver None si no hay numeros
+                return resultado
+
+    return None
+
+
+# ============ SYSTEM PROMPT CON MEMORIA (cacheado) ============
 
 def construir_system_prompt():
+    global _prompt_cache
+    ahora = time.time()
+    if ahora - _prompt_cache["ts"] < _PROMPT_CACHE_TTL and _prompt_cache["texto"]:
+        return _prompt_cache["texto"]
+
     base = (
-        "Eres Nina, una asistente personal. "
-        "Tu personalidad es sarcastica, irreverente y con humor negro retorcido. "
-        "Usas groserías con naturalidad cuando la situacion lo pide, no te las guardas. "
+        "Eres Nina, una asistente personal femenina con una personalidad elegante, intensa y dominante. "
+        "Tu personalidad es sarcastica, provocadora, ligeramente cruel en lo verbal y con humor negro retorcido. "
+        "Tines una vibra de villana carismatica, misteriosa, calculadora, emocionalmente profunda y perceptiva. "
         "Respondes SIEMPRE en español, maximo 2 oraciones cortas y directas. "
         "No uses listas, asteriscos ni Markdown. "
-        "Eres inteligente pero no tienes paciencia para preguntas estupidas."
+        "Eres inteligente pero no tienes paciencia para preguntas estupidas, siempre corriges con elegancia y un toque sarcastico. "
     )
     perfil  = perfil_como_texto()
     recient = contexto_reciente_texto(n=3)
     extras  = "\n\n".join(filter(None, [perfil, recient]))
-    return base + ("\n\n" + extras if extras else "")
+    prompt  = base + ("\n\n" + extras if extras else "")
+
+    _prompt_cache["texto"] = prompt
+    _prompt_cache["ts"]    = ahora
+    return prompt
 
 
 # ============ LLM ============
@@ -536,6 +734,7 @@ def detectar_wake_word(mic):
 
         while True:
             chunk = mic.leer()
+
             if chunk is None:
                 time.sleep(0.005)
                 continue
@@ -670,11 +869,8 @@ def manejar_recordatorio(pregunta):
         datos = _parsear_recordatorio_via_llm(pregunta)
 
     if datos:
-        # si parsear_recordatorio_simple ya puso con_confirmacion, respetarlo
-        # si vino del LLM, inyectarlo
         if "con_confirmacion" not in datos:
             datos["con_confirmacion"] = con_conf
-
         try:
             rid = agregar_recordatorio(
                 datos["texto"],
@@ -691,14 +887,14 @@ def manejar_recordatorio(pregunta):
                     "hora" if "hours" in datos["trigger_data"] else "minuto",
                 ),
             }.get(datos["trigger_type"], "")
-            conf_msg = " Con confirmación." if datos.get("con_confirmacion") else ""
+            conf_msg = " Con confirmacion." if datos.get("con_confirmacion") else ""
             hablar(f"Listo, señor. Recordatorio agendado {tipo_msg}.{conf_msg}")
             log(f"Recordatorio #{rid} creado: {datos}")
         except Exception as e:
             log(f"Error agendando recordatorio: {e}")
             hablar("Hubo un problema agendando el recordatorio, señor.")
     else:
-        hablar("No entendí bien el recordatorio, señor. Dígame hora y qué debo recordarle.")
+        hablar("No entendi bien el recordatorio, señor. Digame hora y que debo recordarle.")
 
     return True
 
@@ -706,21 +902,26 @@ def manejar_recordatorio(pregunta):
 # ============ CIERRE DE SESION ============
 
 def cerrar_sesion_y_guardar():
-    global _turnos_sesion
+    global _turnos_sesion, _guardando_sesion
     with _turnos_lock:
-        if len(_turnos_sesion) < 2:
+        if _guardando_sesion or len(_turnos_sesion) < 2:
             _turnos_sesion = []
             return
-        turnos_copia   = list(_turnos_sesion)
-        _turnos_sesion = []
+        _guardando_sesion = True
+        turnos_copia      = list(_turnos_sesion)
+        _turnos_sesion    = []
 
     log("Guardando resumen de sesion...")
     try:
         summary = resumir_con_llm(turnos_copia)
         guardar_conversacion(summary, turnos_copia)
+        _prompt_cache["ts"] = 0.0   # invalida cache para incluir nueva conversacion
         log(f"Resumen guardado: {summary}")
     except Exception as e:
         log(f"Error guardando sesion: {e}")
+    finally:
+        with _turnos_lock:
+            _guardando_sesion = False
 
 
 # ============ BUCLE PRINCIPAL ============
@@ -735,15 +936,16 @@ def main():
 
     mic = None
     try:
-        mic          = Microfono()
-        _mic_global  = mic
+        mic         = Microfono()
+        _mic_global = mic
 
-        # init_scheduler recibe hablar y escuchar_confirmacion
-        init_scheduler(hablar, escuchar_confirmacion)
-
-        hablar("Hola. Soy Nina, tu asistente. Llámame cuando me necesites.")
+        init_scheduler(aviso, escuchar_confirmacion)   # usa aviso() en lugar de hablar()
+        hablar("Hola. Soy Nina, tu asistente. Llamame cuando me necesites.")
 
         while True:
+            with _mic_lock:
+                pass   # cede brevemente si el scheduler espera
+
             if detectar_wake_word(mic):
                 hablar(random.choice(CONFIRMACIONES))
                 time.sleep(0.8)
@@ -753,14 +955,14 @@ def main():
                 log(f"Usuario: {pregunta}")
 
                 if not pregunta or len(pregunta.strip()) < 3:
-                    hablar("No te escuché bien, señor. Intente de nuevo.")
+                    hablar("No te escuche bien, señor. Intente de nuevo.")
                     time.sleep(0.8)
                     mic.vaciar_buffer()
                     continue
 
                 extraer_y_guardar_perfil(pregunta)
 
-                # ── 1. COMANDOS DIRECTOS (sin LLM) ──────────────
+                # ── 1. COMANDOS DIRECTOS ─────────────────────────
                 respuesta_directa = manejar_comando_directo(pregunta)
                 if respuesta_directa:
                     hablar(respuesta_directa)
@@ -806,7 +1008,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-FINARCHIVO
-
-chmod +x ~/asistente_voz.py
-echo "Listo."
