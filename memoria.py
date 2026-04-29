@@ -1,4 +1,3 @@
-cat > ~/memoria.py << 'FINARCHIVO'
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -184,22 +183,30 @@ def resumir_con_llm(turns, url="http://127.0.0.1:8080"):
 #  RECORDATORIOS
 # ─────────────────────────────────────────────
 
-_hablar_fn          = None
+# Callbacks inyectados desde nina.py
+# _aviso_fn(texto, importante=False)  →  beep(N) + pausa + hablar
+# _escuchar_fn(timeout)               →  str | None
+_aviso_fn           = None
 _escuchar_fn        = None
 _scheduler          = None
-_esperando_confirm  = threading.Event()
 _lock_confirm       = threading.Lock()
 
 
-def init_scheduler(hablar_callback, escuchar_callback):
-    global _hablar_fn, _escuchar_fn, _scheduler
-    _hablar_fn   = hablar_callback
+def init_scheduler(aviso_callback, escuchar_callback):
+    """
+    aviso_callback debe tener firma: aviso(texto: str, importante: bool = False)
+    escuchar_callback debe tener firma: escuchar_confirmacion(timeout: int) -> str | None
+    """
+    global _aviso_fn, _escuchar_fn, _scheduler
+    _aviso_fn    = aviso_callback
     _escuchar_fn = escuchar_callback
 
     _scheduler = BackgroundScheduler(timezone="America/Bogota")
     _scheduler.start()
     _cargar_recordatorios_db()
 
+
+# ── helpers de BD ─────────────────────────────
 
 def marcar_cumplido(reminder_id):
     con = sqlite3.connect(DB_PATH)
@@ -237,6 +244,8 @@ def _desactivar_recordatorio(reminder_id):
     con.close()
 
 
+# ── lógica de aviso ───────────────────────────
+
 def _es_confirmacion(texto):
     """Detecta si el texto del usuario es una confirmacion positiva."""
     if not texto:
@@ -251,9 +260,18 @@ def _es_confirmacion(texto):
 
 
 def _disparar_recordatorio(reminder_id, texto, repeat, con_confirmacion):
-    """Callback del scheduler al dispararse un recordatorio."""
-    if _hablar_fn:
-        _hablar_fn(f"Recordatorio: {texto}")
+    """
+    Callback del scheduler.
+    - 1er disparo              → aviso normal  (1 beep)
+    - Reintentos (intentos > 0) → aviso importante (2 beeps)
+    """
+    if _aviso_fn is None:
+        return
+
+    intentos_previos = obtener_intentos(reminder_id)
+    importante = intentos_previos > 0   # reintento → 2 beeps
+
+    _aviso_fn(f"Recordatorio: {texto}", importante=importante)
 
     if con_confirmacion:
         _flujo_confirmacion(reminder_id, texto, repeat)
@@ -264,36 +282,40 @@ def _disparar_recordatorio(reminder_id, texto, repeat, con_confirmacion):
 
 def _flujo_confirmacion(reminder_id, texto, repeat):
     """Espera confirmacion del usuario. Reintenta si no responde."""
-    MAX_INTENTOS = 2
+    MAX_INTENTOS     = 2
     ESPERA_REINTENTO = 5 * 60   # 5 minutos en segundos
 
     time.sleep(1)
-    if _hablar_fn:
-        _hablar_fn("Ya lo hiciste?")
+    if _aviso_fn:
+        # Pregunta de confirmacion = aviso normal (sin beep extra, ya sonó)
+        _aviso_fn("Ya lo hiciste?", importante=False)
 
     respuesta = _escuchar_fn(timeout=30) if _escuchar_fn else None
 
     if _es_confirmacion(respuesta):
-        if _hablar_fn:
-            _hablar_fn("Perfecto, senor. Marcado como hecho.")
+        if _aviso_fn:
+            _aviso_fn("Perfecto, señor. Marcado como hecho.", importante=False)
         marcar_cumplido(reminder_id)
         if repeat:
             _desactivar_recordatorio(reminder_id)
         return
 
-    # No confirmo — verificar intentos
+    # No confirmó — verificar intentos
     intentos_actuales = obtener_intentos(reminder_id)
     incrementar_intento(reminder_id)
 
     if intentos_actuales >= MAX_INTENTOS:
-        if _hablar_fn:
-            _hablar_fn(f"Senor, ya le avisé {MAX_INTENTOS} veces lo de {texto}. Lo marco como perdido.")
+        if _aviso_fn:
+            _aviso_fn(
+                f"Señor, ya le avisé {MAX_INTENTOS} veces lo de {texto}. Lo marco como perdido.",
+                importante=True,   # aviso de cierre = importante
+            )
         _desactivar_recordatorio(reminder_id)
         return
 
     # Agenda reintento en 5 minutos
-    if _hablar_fn:
-        _hablar_fn("De acuerdo, le recuerdo en 5 minutos.")
+    if _aviso_fn:
+        _aviso_fn("De acuerdo, le recuerdo en 5 minutos.", importante=False)
 
     run_date = datetime.now() + timedelta(seconds=ESPERA_REINTENTO)
     _scheduler.add_job(
@@ -305,6 +327,8 @@ def _flujo_confirmacion(reminder_id, texto, repeat):
         misfire_grace_time=60,
     )
 
+
+# ── carga / agenda ─────────────────────────────
 
 def _cargar_recordatorios_db():
     import json
@@ -602,6 +626,21 @@ def parsear_recordatorio_simple(texto):
             "con_confirmacion": False,
         }
 
+    # en N minutos/horas (intervalo inmediato)
+    m = _re.search(r"en\s+(?:el\s+)?(\d+)\s*(minuto|minutos|hora|horas)", t_limpio)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        kwargs = {"hours": n} if "hora" in unit else {"minutes": n}
+        contenido = _re.sub(
+            r"(recu[eé]rdame|av[ií]same|en\s+(?:el\s+)?\d+\s*(?:minuto|minutos|hora|horas))",
+            "", t_limpio
+        ).strip()
+        return {
+            "texto": contenido or texto,
+            "trigger_type": "interval",
+            "trigger_data": kwargs,
+            "repeat": True,
+            "con_confirmacion": con_conf,
+        }
+
     return None
-FINARCHIVO
-echo "memoria.py listo."
