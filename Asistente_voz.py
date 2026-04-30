@@ -31,8 +31,7 @@ from memoria import (
     agregar_recordatorio, cancelar_recordatorio_por_nombre,
     listar_recordatorios_activos, obtener_recordatorios_hoy,
     obtener_siguiente_recordatorio,
-    detectar_intencion_recordatorio, parsear_recordatorio_simple,
-    detectar_con_confirmacion, obtener_dato,
+    parsear_recordatorio_nuevo, detectar_con_confirmacion, obtener_dato,
 )
 
 # ============ CONFIGURACION ============
@@ -323,13 +322,14 @@ _SINONIMOS: list[tuple[str, set[str]]] = [
                     "llueve", "lloviendo", "viento", "ventoso", "humedo"}),
     ("TAG_CALC",   {"calcula", "calculo", "cuanto", "cuantos", "suma",
                     "resta", "multiplica", "divide", "resultado"}),
-    # Intención de CREAR un recordatorio (verbos compuestos que whisper transcribe juntos)
-    ("TAG_INTENT_REC", {"recuerdame", "recuerda", "avisame", "avisa",
-                        "ponme", "agendame", "agenda", "despiertame",
-                        "temporizador", "alarma"}),
+    # Intención de CREAR un recordatorio — comando explícito con palabra de acción
+    # El usuario dice: "crear recordatorio X ...", "nueva alarma X ...", etc.
+    ("TAG_CREAR_REC", {"crear", "crea", "nuevo", "nueva", "agregar", "agrega",
+                       "añadir", "anade", "programar", "programa"}),
     # Ver / consultar recordatorios existentes
     ("TAG_REC_VER",   {"recordatorio", "recordatorios", "aviso", "avisos",
-                       "alarma", "alarmas", "pendiente", "pendientes"}),
+                       "alarma", "alarmas", "evento", "eventos",
+                       "alerta", "alertas", "pendiente", "pendientes"}),
     ("TAG_HOY",    {"hoy", "pendiente", "pendientes", "programado"}),
     ("TAG_SIGUIENTE", {"siguiente", "proximo", "proximamente", "sigue", "despues"}),
     ("TAG_CANCELA",   {"cancela", "cancelar", "borra", "borrar", "elimina",
@@ -540,12 +540,15 @@ def _cmd_clima(t, tags):
     return _obtener_clima(ciudad)
 
 
+# Centinela: indica "pasar a manejar_recordatorio", distinto de None
+_PASA_RECORDATORIO = object()
+
 # (tags_requeridos, handler)
 # Orden: mas especifico primero para evitar falsos positivos
 _CMD_TABLE: list[tuple[tuple, object]] = [
     # ── intención de CREAR recordatorio → sale del cmd directo hacia manejar_recordatorio ──
     # Retorna None explicitamente para que el bucle principal lo pase al modulo de recordatorios
-    (("TAG_INTENT_REC",), lambda t, tags: None),
+    (("TAG_CREAR_REC", "TAG_REC_VER"), lambda t, tags: _PASA_RECORDATORIO),
     # ── consultas de recordatorios existentes (mas especificos primero) ──
     (("TAG_CANCELA", "TAG_REC_VER"),   _cmd_rec_cancelar),
     (("TAG_REC_VER", "TAG_SIGUIENTE"), _cmd_rec_siguiente),
@@ -583,6 +586,8 @@ def manejar_comando_directo(pregunta: str):
     for requeridos, handler in _CMD_TABLE:
         if _tiene(tags, *requeridos):
             resultado = handler(t, tags)
+            if resultado is _PASA_RECORDATORIO:
+                return None   # señal: dejar pasar a manejar_recordatorio
             if resultado is not None:   # calc puede devolver None si no hay numeros
                 return resultado
 
@@ -859,11 +864,18 @@ def _parsear_recordatorio_via_llm(pregunta):
 
 
 def manejar_recordatorio(pregunta):
-    if not detectar_intencion_recordatorio(pregunta):
+    """
+    Detecta y procesa comando de creacion de recordatorio.
+    Formato esperado: "crear [recordatorio|alarma|evento] <nombre> <cuando> [con confirmacion]"
+    """
+    t    = _normalizar(pregunta)
+    tags = _taggear(t)
+
+    # Requiere TAG_CREAR_REC + TAG_REC_VER para no confundir con consultas
+    if not (_tiene(tags, "TAG_CREAR_REC") and _tiene(tags, "TAG_REC_VER")):
         return False
 
-    con_conf = detectar_con_confirmacion(pregunta)
-    datos    = parsear_recordatorio_simple(pregunta)
+    datos = parsear_recordatorio_nuevo(pregunta)
 
     if not datos:
         datos = _parsear_recordatorio_via_llm(pregunta)
