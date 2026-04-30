@@ -495,151 +495,221 @@ def extraer_y_guardar_perfil(texto):
 
 
 # ─────────────────────────────────────────────
-#  DETECCION DE INTENCION DE RECORDATORIO
+#  PARSER DE RECORDATORIO ESTRUCTURADO
+# ─────────────────────────────────────────────
+#
+#  Formato del comando de voz esperado:
+#
+#    "crear recordatorio <nombre> <cuando> [con confirmación]"
+#    "crear alarma       <nombre> <cuando> [con confirmación]"
+#    "crear evento       <nombre> <cuando> [con confirmación]"
+#
+#  Ejemplos:
+#    "crear recordatorio estudiar inglés todos los días a las 10 pm"
+#    "crear alarma reunión mañana a las 3"
+#    "crear recordatorio tomar agua cada 2 horas con confirmación"
+#    "crear recordatorio pastilla en 30 minutos"
+#    "crear alarma despertador a las 6"      ← hoy o mañana según hora actual
+#
+#  El parser trabaja en 4 pasos independientes sobre el texto normalizado:
+#    1. Quitar prefijo de acción  (crear / nueva / agregar …)
+#    2. Quitar modificador        (con confirmación)
+#    3. Detectar frecuencia/trigger
+#    4. Extraer nombre = lo que queda
 # ─────────────────────────────────────────────
 
-_INTENT_RECORDATORIO = [
-    r"recu[eé]rdame",
-    r"ponme (?:un )?recordatorio",
-    r"av[ií]same",
-    r"alarma para",
-    r"agenda (?:que|para)",
-    r"despi[eé]rtame",
-    r"temporizador de",
-    r"pon (?:un )?temporizador",
-]
+import unicodedata as _ud
 
-def detectar_intencion_recordatorio(texto):
-    t = texto.lower()
-    return any(_re.search(p, t) for p in _INTENT_RECORDATORIO)
+def _norm(texto: str) -> str:
+    """Minúsculas + quitar tildes + colapsar espacios. Sin regex."""
+    nfkd = _ud.normalize("NFD", texto.lower())
+    s = "".join(c for c in nfkd if _ud.category(c) != "Mn")
+    for ch in "¿?¡!.,;:\"'()[]{}":
+        s = s.replace(ch, " ")
+    return " ".join(s.split())
 
 
-def detectar_con_confirmacion(texto):
-    t = texto.lower()
-    return bool(_re.search(r"con confirmaci[oó]n", t))
+# Prefijos de acción que se eliminan del texto antes de extraer el nombre
+_PREFIJO_ACCION = _re.compile(
+    r"^(?:crear?|nuevo|nueva|agregar?|anadir?|programar?)\s+"
+    r"(?:un[ao]?\s+)?"                         # artículo opcional: un, una, unos
+    r"(?:recordatorio|alarma|evento|aviso|alerta)\s*",
+    _re.IGNORECASE,
+)
+
+# Modificador: con confirmación
+_MOD_CONFIRMACION = _re.compile(r"\bcon\s+confirmacion\b")
+
+# ── bloques de tiempo (orden importa: más específico primero) ──────────────────
+
+# "todos los días a las HH[:MM] [am|pm]"
+_RE_CRON_DIARIO = _re.compile(
+    r"todos\s+los\s+dias?\s+a\s+las\s+(\d{1,2})(?:[:\s](\d{2}))?\s*(am|pm)?"
+)
+
+# "cada N horas|minutos"
+_RE_INTERVAL = _re.compile(
+    r"cada\s+(\d+)\s*(hora|horas|minuto|minutos)"
+)
+
+# "en N minutos|horas"  (temporizador one-shot)
+_RE_EN_N = _re.compile(
+    r"\ben\s+(\d+)\s*(minuto|minutos|hora|horas)\b"
+)
+
+# "mañana a las HH[:MM] [am|pm]"
+_RE_MANANA = _re.compile(
+    r"manana\s+a\s+las\s+(\d{1,2})(?:[:\s](\d{2}))?\s*(am|pm)?"
+)
+
+# "hoy|esta tarde|esta noche a las HH[:MM] [am|pm]"
+_RE_HOY = _re.compile(
+    r"(?:hoy|esta\s+tarde|esta\s+noche)\s+a\s+las\s+(\d{1,2})(?:[:\s](\d{2}))?\s*(am|pm)?"
+)
+
+# "a las HH[:MM] [am|pm]"  (sin día → hoy o mañana según si ya pasó)
+_RE_HORA_SOLA = _re.compile(
+    r"\ba\s+las\s+(\d{1,2})(?:[:\s](\d{2}))?\s*(am|pm)?"
+)
 
 
-def parsear_recordatorio_simple(texto):
-    t = texto.lower()
-    con_conf = detectar_con_confirmacion(t)
-    t_limpio = _re.sub(r"con confirmaci[oó]n", "", t).strip()
+def _hora_a_24(h: int, mi: int, ampm: str | None) -> tuple[int, int]:
+    """Convierte hora 12h con am/pm a 24h."""
+    if ampm == "pm" and h != 12:
+        h += 12
+    elif ampm == "am" and h == 12:
+        h = 0
+    return h, mi
 
-    # intervalo: "cada N horas/minutos"
-    m = _re.search(r"cada (\d+)\s*(hora|horas|minuto|minutos)", t_limpio)
+
+def _quitar_bloque_tiempo(t: str) -> str:
+    """Elimina del texto normalizado todos los fragmentos de tiempo."""
+    for pat in (_RE_CRON_DIARIO, _RE_INTERVAL, _RE_EN_N,
+                _RE_MANANA, _RE_HOY, _RE_HORA_SOLA):
+        t = pat.sub("", t)
+    # quitar palabras funcionales sobrantes (solo como palabras completas)
+    for palabra in (r"\ba\b", r"\blas\b", r"\bpara\b", r"\bde\b",
+                    r"\blos\b", r"\bdias\b", r"\btodos\b", r"\bcon\b",
+                    r"\bconfirmacion\b"):
+        t = _re.sub(palabra, " ", t)
+    # quitar "s" suelta que queda del plural "horas/minutos" al recortar
+    t = _re.sub(r"\bs\b", " ", t)
+    return " ".join(t.split())
+
+
+def detectar_con_confirmacion(texto: str) -> bool:
+    return bool(_MOD_CONFIRMACION.search(_norm(texto)))
+
+
+def parsear_recordatorio_nuevo(texto: str) -> dict | None:
+    """
+    Parser estructurado para el formato de comando explícito.
+    Retorna dict compatible con agregar_recordatorio() o None si no parsea.
+    """
+    t = _norm(texto)
+
+    # 1. Verificar que empieza con prefijo de acción + tipo
+    if not _PREFIJO_ACCION.match(t):
+        return None
+
+    # 2. Quitar prefijo de acción
+    t_sin_prefijo = _PREFIJO_ACCION.sub("", t).strip()
+
+    # 3. Detectar y quitar modificador con confirmación
+    con_conf = bool(_MOD_CONFIRMACION.search(t_sin_prefijo))
+    t_sin_mod = _MOD_CONFIRMACION.sub("", t_sin_prefijo).strip()
+
+    # ── 4. Detectar trigger (más específico primero) ──────────────────────────
+
+    # CRON DIARIO: "todos los días a las 10 pm"
+    m = _RE_CRON_DIARIO.search(t_sin_mod)
     if m:
-        n, unit = int(m.group(1)), m.group(2)
-        kwargs = {"hours": n} if "hora" in unit else {"minutes": n}
-        contenido = _re.sub(
-            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|cada \d+ (?:hora|horas|minuto|minutos))",
-            "", t_limpio
-        ).strip()
+        h, mi_str, ampm = int(m.group(1)), m.group(2) or "0", m.group(3)
+        h, mi = _hora_a_24(h, int(mi_str), ampm)
+        nombre = _quitar_bloque_tiempo(t_sin_mod).strip() or "Recordatorio diario"
         return {
-            "texto": contenido or texto,
-            "trigger_type": "interval",
-            "trigger_data": kwargs,
-            "repeat": True,
-            "con_confirmacion": con_conf,
-        }
-
-    # cron diario
-    m = _re.search(r"todos los d(?:i|í)as a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
-    if m:
-        h, mi = int(m.group(1)), int(m.group(2) or 0)
-        contenido = _re.sub(
-            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|todos los d(?:i|í)as a las \d+[:\s]?\d*)",
-            "", t_limpio
-        ).strip()
-        return {
-            "texto": contenido or texto,
+            "texto": nombre,
             "trigger_type": "cron",
             "trigger_data": {"hour": h, "minute": mi},
             "repeat": True,
             "con_confirmacion": con_conf,
         }
 
-    # mañana a las HH
-    m = _re.search(r"ma(?:ñ|n)ana a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
+    # INTERVALO: "cada 2 horas"
+    m = _RE_INTERVAL.search(t_sin_mod)
     if m:
-        h, mi = int(m.group(1)), int(m.group(2) or 0)
-        manana = datetime.now() + timedelta(days=1)
-        run_date = manana.replace(hour=h, minute=mi, second=0, microsecond=0)
-        contenido = _re.sub(
-            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|ma(?:ñ|n)ana a las \d+[:\s]?\d*)",
-            "", t_limpio
-        ).strip()
+        n, unit = int(m.group(1)), m.group(2)
+        kwargs = {"hours": n} if "hora" in unit else {"minutes": n}
+        nombre = _quitar_bloque_tiempo(t_sin_mod).strip() or f"Cada {n} {'hora' if 'hora' in unit else 'minuto'}s"
         return {
-            "texto": contenido or texto,
-            "trigger_type": "date",
-            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
-            "repeat": False,
+            "texto": nombre,
+            "trigger_type": "interval",
+            "trigger_data": kwargs,
+            "repeat": True,
             "con_confirmacion": con_conf,
         }
 
-    # hoy a las HH
-    m = _re.search(r"(?:hoy|esta tarde|esta noche) a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
-    if m:
-        h, mi = int(m.group(1)), int(m.group(2) or 0)
-        run_date = datetime.now().replace(hour=h, minute=mi, second=0, microsecond=0)
-        contenido = _re.sub(
-            r"(recu[eé]rdame|av[ií]same|ponme.*?recordatorio|(?:hoy|esta tarde|esta noche) a las \d+[:\s]?\d*)",
-            "", t_limpio
-        ).strip()
-        return {
-            "texto": contenido or texto,
-            "trigger_type": "date",
-            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
-            "repeat": False,
-            "con_confirmacion": con_conf,
-        }
-
-    # temporizador: "en N minutos/horas"
-    m = _re.search(r"(?:temporizador de|en)\s+(\d+)\s*(minuto|minutos|hora|horas)", t_limpio)
+    # TEMPORIZADOR: "en 30 minutos"
+    m = _RE_EN_N.search(t_sin_mod)
     if m:
         n, unit = int(m.group(1)), m.group(2)
         delta = timedelta(hours=n) if "hora" in unit else timedelta(minutes=n)
         run_date = datetime.now() + delta
-        contenido = _re.sub(
-            r"(recu[eé]rdame|av[ií]same|pon.*?temporizador.*?de|en \d+ (?:minuto|minutos|hora|horas))",
-            "", t_limpio
-        ).strip()
+        nombre = _quitar_bloque_tiempo(t_sin_mod).strip() or f"Temporizador {n} {'hora' if 'hora' in unit else 'minuto'}s"
         return {
-            "texto": contenido or f"Temporizador de {n} {'hora' if 'hora' in unit else 'minuto'}s",
+            "texto": nombre,
             "trigger_type": "date",
             "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
             "repeat": False,
             "con_confirmacion": con_conf,
         }
 
-    # despiértame a las HH
-    m = _re.search(r"despi[eé]rtame a las (\d{1,2})[:\s]?(\d{0,2})", t_limpio)
+    # MAÑANA A LAS HH
+    m = _RE_MANANA.search(t_sin_mod)
     if m:
-        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        h, mi_str, ampm = int(m.group(1)), m.group(2) or "0", m.group(3)
+        h, mi = _hora_a_24(h, int(mi_str), ampm)
+        run_date = (datetime.now() + timedelta(days=1)).replace(
+            hour=h, minute=mi, second=0, microsecond=0)
+        nombre = _quitar_bloque_tiempo(t_sin_mod).strip() or "Recordatorio"
+        return {
+            "texto": nombre,
+            "trigger_type": "date",
+            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
+            "repeat": False,
+            "con_confirmacion": con_conf,
+        }
+
+    # HOY A LAS HH
+    m = _RE_HOY.search(t_sin_mod)
+    if m:
+        h, mi_str, ampm = int(m.group(1)), m.group(2) or "0", m.group(3)
+        h, mi = _hora_a_24(h, int(mi_str), ampm)
+        run_date = datetime.now().replace(hour=h, minute=mi, second=0, microsecond=0)
+        nombre = _quitar_bloque_tiempo(t_sin_mod).strip() or "Recordatorio"
+        return {
+            "texto": nombre,
+            "trigger_type": "date",
+            "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
+            "repeat": False,
+            "con_confirmacion": con_conf,
+        }
+
+    # HORA SOLA: "a las 6"  → hoy si no pasó, mañana si ya pasó
+    m = _RE_HORA_SOLA.search(t_sin_mod)
+    if m:
+        h, mi_str, ampm = int(m.group(1)), m.group(2) or "0", m.group(3)
+        h, mi = _hora_a_24(h, int(mi_str), ampm)
         ahora = datetime.now()
         run_date = ahora.replace(hour=h, minute=mi, second=0, microsecond=0)
         if run_date <= ahora:
             run_date += timedelta(days=1)
+        nombre = _quitar_bloque_tiempo(t_sin_mod).strip() or "Recordatorio"
         return {
-            "texto": "Despertador",
+            "texto": nombre,
             "trigger_type": "date",
             "trigger_data": {"run_date": run_date.strftime("%Y-%m-%d %H:%M:%S")},
             "repeat": False,
-            "con_confirmacion": False,
-        }
-
-    # en N minutos/horas (intervalo inmediato)
-    m = _re.search(r"en\s+(?:el\s+)?(\d+)\s*(minuto|minutos|hora|horas)", t_limpio)
-    if m:
-        n, unit = int(m.group(1)), m.group(2)
-        kwargs = {"hours": n} if "hora" in unit else {"minutes": n}
-        contenido = _re.sub(
-            r"(recu[eé]rdame|av[ií]same|en\s+(?:el\s+)?\d+\s*(?:minuto|minutos|hora|horas))",
-            "", t_limpio
-        ).strip()
-        return {
-            "texto": contenido or texto,
-            "trigger_type": "interval",
-            "trigger_data": kwargs,
-            "repeat": True,
             "con_confirmacion": con_conf,
         }
 
