@@ -1,3 +1,26 @@
 # virtual-assistant-Raspberry-pi-5
 
 como primer paso es instalar las librerias:
+
+----------------------------------------------------------
+Instalacion Home Asistent
+
+# 1. Instalar Docker oficial (si no lo hiciste ya)
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+newgrp docker
+
+# 2. Crear carpeta de datos
+mkdir -p ~/homeassistant
+
+# 3. Levantar HA con Docker
+docker run -d \
+  --name homeassistant \
+  --privileged \
+  --restart=unless-stopped \
+  -e TZ=America/Bogota \
+  -v ~/homeassistant:/config \
+  -v /run/dbus:/run/dbus:ro \
+  --network=host \
+  ghcr.io/home-assistant/home-assistant:stable
