@@ -4,7 +4,7 @@
 homeassistant.py — Control de dispositivos via Home Assistant REST API para Nina.
 
 Configuración en ~/.env_nina:
-    HA_TOKEN=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiI3YTY2Nzc0MmZhMGY0NzM1OGY3OTcyZWUxN2M2YmZiYyIsImlhdCI6MTc3NzY2OTYzOSwiZXhwIjoyMDkzMDI5NjM5fQ.RGi5GWGbtpqkW7ctDmN-SBlgblyOBh8j2_Y47yUCcOk
+    HA_TOKEN= tu token
     HA_URL=http://192.168.20.21:8123        ← opcional, este es el default
 
 Comandos de voz que Nina entiende:
