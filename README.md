@@ -8,7 +8,7 @@ se debe tener estos 3 archivos para el funcionamiento del asistente:
 - [homeassistant.py](./homeassistant.py)
 
 Los demas codigos son pruebas por separado de cada funcion:
-- [IA + TTS](./IA + TTS)
+- 
 - 
 
 ----------------------------------------------------------
