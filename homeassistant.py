@@ -4,7 +4,7 @@
 homeassistant.py — Control de dispositivos via Home Assistant REST API para Nina.
 
 Configuración en ~/.env_nina:
-    HA_TOKEN= tu token
+    HA_TOKEN=tu_token_aqui
     HA_URL=http://192.168.20.21:8123        ← opcional, este es el default
 
 Comandos de voz que Nina entiende:
@@ -40,7 +40,17 @@ def _leer_env() -> dict:
     return env
 
 _ENV     = _leer_env()
-HA_URL   = _ENV.get("HA_URL", "http://192.168.20.21:8123").rstrip("/")
+def _detectar_url_ha() -> str:
+    """
+    Detecta la URL de HA en este orden:
+    1. ~/.env_nina → HA_URL
+    2. localhost (el contenedor usa --network=host, misma IP que la Pi)
+    """
+    url = _ENV.get("HA_URL", "").rstrip("/")
+    return url if url else "http://localhost:8123"
+
+
+HA_URL   = _detectar_url_ha()
 HA_TOKEN = _ENV.get("HA_TOKEN", "")
 
 _HEADERS = {
@@ -328,6 +338,9 @@ def activar_escena(texto_norm: str) -> str:
 
 
 def verificar_conexion() -> bool:
-    """Verifica que HA esté accesible. Usada al arrancar Nina."""
+    """Verifica que HA esté accesible."""
     data = _get("config")
-    return data is not None and "location_name" in data
+    if data is not None and "location_name" in data:
+        print(f"[HA] Conectado en {HA_URL}")
+        return True
+    return False
