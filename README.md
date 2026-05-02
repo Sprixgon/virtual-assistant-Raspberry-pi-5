@@ -11,11 +11,12 @@ se debe tener estos 3 archivos para el funcionamiento del asistente:
 # Instalacion Home Asistent
 
 # 1. Instalar Docker oficial
+'''python
 curl -fsSL https://get.docker.com -o get-docker.sh
 sudo sh get-docker.sh
 sudo usermod -aG docker $USER
 newgrp docker
-
+'''
 # 2. Crear carpeta de datos
 mkdir -p ~/homeassistant
 
