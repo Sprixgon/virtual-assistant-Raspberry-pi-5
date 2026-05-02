@@ -2,10 +2,15 @@
 
 como primer paso es instalar las librerias:
 
-----------------------------------------------------------
-Instalacion Home Asistent
+se debe tener estos 3 archivos para el funionamiento del asistente:
+- Asistente_voz.py
+- memoria.py
+- homeassistant.py
 
-# 1. Instalar Docker oficial (si no lo hiciste ya)
+----------------------------------------------------------
+# Instalacion Home Asistent
+
+# 1. Instalar Docker oficial
 curl -fsSL https://get.docker.com -o get-docker.sh
 sudo sh get-docker.sh
 sudo usermod -aG docker $USER
