@@ -2,14 +2,24 @@
 
 como primer paso es instalar las librerias:
 
+Se usa como modelo de IA Qwen, se probo con estos modelos en especifico:
+
+#Qwen 1.5B
+El modelo Qwen 1.5B en versión cuantizada a 4 bits (Q4) ofrece un buen equilibrio entre rendimiento y consumo de recursos. Puede ejecutarse en entornos locales con aproximadamente 2–4 GB de RAM, incluso sin GPU dedicada, lo que lo hace viable para equipos modestos o dispositivos edge.
+En términos de inteligencia, proporciona una capacidad media: es capaz de mantener contexto, generar texto coherente y resolver tareas moderadamente complejas como scripting, automatización o asistentes conversacionales básicos. La cuantización reduce el uso de memoria y mejora la velocidad de inferencia, con una leve pérdida de precisión.
+
+#Qwen 0.5B
+El modelo Qwen 0.5B cuantizado a 4 bits está diseñado para entornos de muy bajos recursos, pudiendo ejecutarse con alrededor de 1–2 GB de RAM. Es ideal para dispositivos embebidos o proyectos donde la eficiencia es crítica.
+Su nivel de inteligencia es básico, adecuado para tareas simples como ejecución de comandos, respuestas cortas o automatización ligera. Aunque su capacidad de razonamiento y contexto es limitada frente a modelos más grandes, su bajo consumo lo convierte en una excelente opción para soluciones rápidas y ligeras en hardware restringido.
+
+
 se debe tener estos 3 archivos para el funcionamiento del asistente:
 - [Asistente_voz.py](./Asistente_voz.py)
 - [memoria.py](./memoria.py)
 - [homeassistant.py](./homeassistant.py)
 
-Los demas codigos son pruebas por separado de cada funcion:
-- 
-- 
+Los demas codigos son pruebas por separado de cada funcion
+
 
 ----------------------------------------------------------
 # Instalacion Home Asistent
