@@ -38,7 +38,7 @@ from memoria import (
 MODELO        = os.path.expanduser("~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
 URL           = "http://127.0.0.1:8080"
 WHISPER       = os.path.expanduser("~/whisper.cpp/build/bin/whisper-cli")
-WHISPER_MODEL = os.path.expanduser("~/whisper.cpp/models/ggml-tiny.bin")
+WHISPER_MODEL = os.path.expanduser("~/whisper.cpp/models/ggml-base.bin")
 
 SAMPLE_RATE       = 16000
 CHUNK_DURATION_MS = 30
