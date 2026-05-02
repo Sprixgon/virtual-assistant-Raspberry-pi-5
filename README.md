@@ -2,10 +2,10 @@
 
 como primer paso es instalar las librerias:
 
-se debe tener estos 3 archivos para el funionamiento del asistente:
+se debe tener estos 3 archivos para el funcionamiento del asistente:
 - [Asistente_voz.py](./Asistente_voz.py)
 - [memoria.py](./memoria.py)
-- homeassistant.py
+- [homeassistant.py](./homeassistant.py)
 
 ----------------------------------------------------------
 # Instalacion Home Asistent
