@@ -7,6 +7,10 @@ se debe tener estos 3 archivos para el funcionamiento del asistente:
 - [memoria.py](./memoria.py)
 - [homeassistant.py](./homeassistant.py)
 
+Los demas codigos son pruebas por separado de cada funcion:
+- [IA + TTS](./IA + TTS)
+- 
+
 ----------------------------------------------------------
 # Instalacion Home Asistent
 
