@@ -440,7 +440,7 @@ def _obtener_clima_async(ciudad, resultado_ref):
         )
     except Exception as e:
         log(f"Error clima: {e}")
-        resultado_ref[0] = "No pude obtener el clima en este momento, senor."
+        resultado_ref[0] = "No pude obtener el clima en este momento, señor."
 
 
 def _obtener_clima(ciudad: str) -> str:
@@ -456,7 +456,7 @@ def _ciudad_desde_texto(texto_norm: str) -> str:
     m = re.search(r'(?:clima|tiempo|temperatura|calor|frio|grados)\s+(?:en|de)\s+(\w+(?:\s+\w+)?)', texto_norm)
     if m:
         return m.group(1).strip()
-    return obtener_dato("ciudad") or "Bogota"
+    return obtener_dato("ciudad") or "Villavicencio"
 
 
 # ── tabla de comandos (declarativa) ──────────────────────────────────────────
@@ -466,7 +466,7 @@ def _ciudad_desde_texto(texto_norm: str) -> str:
 # Orden importa: los mas especificos van primero.
 
 def _cmd_hora(t, tags):
-    return f"Son las {time.strftime('%H:%M')}, senor."
+    return f"Son las {time.strftime('%H:%M')}, señor."
 
 def _cmd_fecha(t, tags):
     from datetime import datetime as _dt
@@ -474,19 +474,19 @@ def _cmd_fecha(t, tags):
     meses = ["enero","febrero","marzo","abril","mayo","junio",
              "julio","agosto","septiembre","octubre","noviembre","diciembre"]
     hoy = _dt.now()
-    return f"Hoy es {dias[hoy.weekday()]} {hoy.day} de {meses[hoy.month-1]} de {hoy.year}, senor."
+    return f"Hoy es {dias[hoy.weekday()]} {hoy.day} de {meses[hoy.month-1]} de {hoy.year}, señor."
 
 def _cmd_rec_listar(t, tags):
     activos = listar_recordatorios_activos()
     if not activos:
-        return "No tiene ningun recordatorio activo, senor."
+        return "No tiene ningun recordatorio activo, señor."
     textos = [r["texto"] for r in activos[:5]]
     return "Sus recordatorios: " + ". ".join(textos) + "."
 
 def _cmd_rec_hoy(t, tags):
     hoy_r = obtener_recordatorios_hoy()
     if not hoy_r:
-        return "No tiene nada programado para hoy, senor."
+        return "No tiene nada programado para hoy, señor."
     partes = [
         f"{r['texto']} a las {r['hora']}" if "hora" in r else r["texto"]
         for r in hoy_r
@@ -496,7 +496,7 @@ def _cmd_rec_hoy(t, tags):
 def _cmd_rec_siguiente(t, tags):
     sig = obtener_siguiente_recordatorio()
     if not sig:
-        return "No hay ningun proximo recordatorio programado, senor."
+        return "No hay ningun proximo recordatorio programado, señor."
     cuando  = sig["cuando"].strftime("%H:%M")
     job_id  = sig["job_id"].replace("reminder_", "")
     activos = listar_recordatorios_activos()
@@ -510,25 +510,25 @@ def _cmd_rec_cancelar(t, tags):
         r'\s+(?:el\s+)?(?:recordatorio|aviso|alarma)\s+(?:de\s+)?(.+)', t
     )
     if not m:
-        return "Digame que recordatorio cancelar, senor."
+        return "Digame que recordatorio cancelar, señor."
     nombre = m.group(1).strip().rstrip(".,")
     ok = cancelar_recordatorio_por_nombre(nombre)
-    return (f"Recordatorio de {nombre} cancelado, senor." if ok
+    return (f"Recordatorio de {nombre} cancelado, señor." if ok
             else f"No encontre ningun recordatorio llamado {nombre}, senor.")
 
 def _cmd_perfil_ver(t, tags):
     perfil = perfil_como_texto()
     if not perfil:
-        return "No tengo ningun dato suyo guardado, senor."
+        return "No tengo ningun dato suyo guardado, señor."
     return perfil.replace("Datos del usuario:\n", "Lo que se de usted: ").replace("\n", ". ")
 
 def _cmd_perfil_borrar(t, tags):
     borrar_perfil()
     _prompt_cache["ts"] = 0.0
-    return "Perfil borrado, senor. Empezamos de cero."
+    return "Perfil borrado, señor. Empezamos de cero."
 
 def _cmd_apagar(t, tags):
-    hablar("Hasta luego, senor.")
+    hablar("Hasta luego, señor.")
     cerrar_sesion_y_guardar()
     sys.exit(0)
 
@@ -960,7 +960,7 @@ def main():
 
             if detectar_wake_word(mic):
                 hablar(random.choice(CONFIRMACIONES))
-                time.sleep(0.8)
+                time.sleep(0.6)
                 mic.vaciar_buffer()
 
                 pregunta = grabar_pregunta(mic)
