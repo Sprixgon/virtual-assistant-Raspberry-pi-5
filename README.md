@@ -49,3 +49,59 @@ docker run -d \
   --network=host \
   ghcr.io/home-assistant/home-assistant:stable
 ```
+
+----------------------------------------------------------
+
+# configurar el inicio automatico del asistente
+
+1. Crear el archivo de servicio:
+```python
+sudo nano /etc/systemd/system/nina.service
+```
+2. Pega esto adentro
+```python
+[Unit]
+Description=Asistente Nina
+After=network.target sound.target
+
+[Service]
+Type=simple
+User=juan
+WorkingDirectory=/home/juan
+ExecStart=/home/juan/asistente_env/bin/python /home/juan/asistente_voz.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+```
+3. Guarda y activa el servicio:
+```python
+# Recargar systemd para que vea el archivo nuevo
+sudo systemctl daemon-reload
+
+# Activar para que inicie solo al encender
+sudo systemctl enable nina.service
+
+# Iniciarlo ahora mismo para probar
+sudo systemctl start nina.service
+```
+4. Comandos útiles del día a día:
+```python
+# Ver si está corriendo y los últimos logs
+sudo systemctl status nina.service
+
+# Ver logs en tiempo real (útil para depurar)
+journalctl -u nina.service -f
+
+# Reiniciar manualmente
+sudo systemctl restart nina.service
+
+# Detenerlo
+sudo systemctl stop nina.service
+
+# Desactivar el inicio automático
+sudo systemctl disable nina.service
+```
