@@ -63,17 +63,17 @@ pcm.!default {
 
 pcm.parlante {
     type plug
-    slave.pcm "hw:0,0"
+    slave.pcm "hw:MAX98357A,0"
 }
 
 pcm.microfono {
     type plug
-    slave.pcm "hw:3,0"
+    slave.pcm "hw:Device,0"
 }
 
 ctl.!default {
     type hw
-    card 0
+    card MAX98357A
 }
 ```
 ----------------------------------------------------------
