@@ -29,23 +29,23 @@ junto con las respectivas carpetas de cada modulo:
 
 # Resumen Tecnico del Asistente:
 
-Detección de voz (Speech-to-Text)
+## Detección de voz (Speech-to-Text)
 
 Whisper.cpp — modelo ggml-base.bin
 
- Detección de actividad de voz (VAD)
+## Detección de actividad de voz (VAD)
  
  WebRTC VAD — librería webrtcvad
 
- Síntesis de voz (Text-to-Speech)
+## Síntesis de voz (Text-to-Speech)
  
  Pico2Wave — voz es-ES
 
- Modelo de lenguaje (LLM)
+## Modelo de lenguaje (LLM)
  
  Qwen 2.5 1.5B — archivo qwen2.5-1.5b-instruct-q4_k_m.gguf
 
- Pipeline de reconocimiento (sin IA)
+## Pipeline de reconocimiento (sin IA)
  
  Antes de llegar al LLM, el código tiene un sistema híbrido de comandos directos que responde al instante para: hora, fecha, clima, calculadora, recordatorios, y control de dispositivos HA — sin       gastar recursos del modelo.
 
