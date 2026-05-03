@@ -726,7 +726,7 @@ class Microfono:
         ajustar_microfono()
         self.proceso = subprocess.Popen(
             [
-                "arecord", "-D", "default",
+                "arecord", "-D", "plughw:Device,0",
                 "-r", str(SAMPLE_RATE),
                 "-c", "1",
                 "-f", "S16_LE",
