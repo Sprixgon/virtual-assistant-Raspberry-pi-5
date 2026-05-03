@@ -50,8 +50,32 @@ Whisper.cpp — modelo ggml-base.bin
  Antes de llegar al LLM, el código tiene un sistema híbrido de comandos directos que responde al instante para: hora, fecha, clima, calculadora, recordatorios, y control de dispositivos HA — sin       gastar recursos del modelo.
 
 Los demas codigos son pruebas por separado de cada funcion
+----------------------------------------------------------
+para la configuracion de audio:
+/etc/asound.conf
+```python
+# Reproduccion -> MAX98357A (parlante)
+pcm.!default {
+    type asym
+    playback.pcm "parlante"
+    capture.pcm "microfono"
+}
 
+pcm.parlante {
+    type plug
+    slave.pcm "hw:0,0"
+}
 
+pcm.microfono {
+    type plug
+    slave.pcm "hw:3,0"
+}
+
+ctl.!default {
+    type hw
+    card 0
+}
+```
 ----------------------------------------------------------
 # Instalacion Home Asistent
 
