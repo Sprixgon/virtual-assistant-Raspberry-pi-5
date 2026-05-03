@@ -26,18 +26,18 @@ Los demas codigos son pruebas por separado de cada funcion
 ----------------------------------------------------------
 # Instalacion Home Asistent
 
-# 1. Instalar Docker oficial
+1. Instalar Docker oficial
 ```python
 curl -fsSL https://get.docker.com -o get-docker.sh
 sudo sh get-docker.sh
 sudo usermod -aG docker $USER
 newgrp docker
 ```
-# 2. Crear carpeta de datos
+2. Crear carpeta de datos
 ```python
 mkdir -p ~/homeassistant
 ```
-# 3. Levantar HA con Docker
+3. Levantar HA con Docker
 ```python
 docker run -d \
   --name homeassistant \
