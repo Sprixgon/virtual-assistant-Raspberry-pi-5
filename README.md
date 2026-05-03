@@ -19,7 +19,7 @@ se debe tener estos 3 archivos para el funcionamiento del asistente:
 - [Asistente_voz.py](./Asistente_voz.py)
 - [memoria.py](./memoria.py)
 - [homeassistant.py](./homeassistant.py)
-- [.env/nina](~/.env/nina)
+- [.env/nina](~/.env_nina)
 
 Los demas codigos son pruebas por separado de cada funcion
 
