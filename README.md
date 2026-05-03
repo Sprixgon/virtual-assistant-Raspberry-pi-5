@@ -15,7 +15,7 @@ El modelo Qwen 0.5B cuantizado a 4 bits está diseñado para entornos de muy baj
 Su nivel de inteligencia es básico, adecuado para tareas simples como ejecución de comandos, respuestas cortas o automatización ligera. Aunque su capacidad de razonamiento y contexto es limitada frente a modelos más grandes, su bajo consumo lo convierte en una excelente opción para soluciones rápidas y ligeras en hardware restringido.
 
 
-se debe tener estos 3 archivos para el funcionamiento del asistente:
+se debe tener estos archivos para el funcionamiento del asistente:
 - [Asistente_voz.py](./Asistente_voz.py)
 - [memoria.py](./memoria.py)
 - [homeassistant.py](./homeassistant.py)
