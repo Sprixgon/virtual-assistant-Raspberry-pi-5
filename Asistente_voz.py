@@ -62,10 +62,10 @@ RUIDO_CONOCIDO = {
 }
 
 CONFIRMACIONES = [
-    "Dime, senor.",
-    "Si, senor.",
-    "Aqui estoy, senor.",
-    "A sus ordenes, senor.",
+    "Dime, señor.",
+    "Si, señor.",
+    "Aqui estoy, señor.",
+    "A sus ordenes, señor.",
 ]
 
 # ============ ESTADO GLOBAL ============
@@ -432,7 +432,7 @@ def _obtener_clima(ciudad):
     t = threading.Thread(target=_obtener_clima_async, args=(ciudad, resultado), daemon=True)
     t.start()
     t.join(timeout=9)
-    return resultado[0] or "No pude obtener el clima, senor."
+    return resultado[0] or "No pude obtener el clima, señor."
 
 
 def _ciudad_desde_texto(texto_norm):
@@ -445,7 +445,7 @@ def _ciudad_desde_texto(texto_norm):
 # ── Handlers generales ───────────────────────────────────────────────────────
 
 def _cmd_hora(t, tags):
-    return f"Son las {time.strftime('%H:%M')}, senor."
+    return f"Son las {time.strftime('%H:%M')}, señor."
 
 def _cmd_fecha(t, tags):
     from datetime import datetime as _dt
@@ -458,14 +458,14 @@ def _cmd_fecha(t, tags):
 def _cmd_rec_listar(t, tags):
     activos = listar_recordatorios_activos()
     if not activos:
-        return "No tiene ningun recordatorio activo, senor."
+        return "No tiene ningun recordatorio activo, señor."
     textos = [r["texto"] for r in activos[:5]]
     return "Sus recordatorios: " + ". ".join(textos) + "."
 
 def _cmd_rec_hoy(t, tags):
     hoy_r = obtener_recordatorios_hoy()
     if not hoy_r:
-        return "No tiene nada programado para hoy, senor."
+        return "No tiene nada programado para hoy, señor."
     partes = [
         f"{r['texto']} a las {r['hora']}" if "hora" in r else r["texto"]
         for r in hoy_r
@@ -475,7 +475,7 @@ def _cmd_rec_hoy(t, tags):
 def _cmd_rec_siguiente(t, tags):
     sig = obtener_siguiente_recordatorio()
     if not sig:
-        return "No hay ningun proximo recordatorio programado, senor."
+        return "No hay ningun proximo recordatorio programado, señor."
     cuando  = sig["cuando"].strftime("%H:%M")
     job_id  = sig["job_id"].replace("reminder_", "")
     activos = listar_recordatorios_activos()
@@ -488,25 +488,25 @@ def _cmd_rec_cancelar(t, tags):
         r'\s+(?:el\s+)?(?:recordatorio|aviso|alarma)\s+(?:de\s+)?(.+)', t
     )
     if not m:
-        return "Digame que recordatorio cancelar, senor."
+        return "Digame que recordatorio cancelar, señor."
     nombre = m.group(1).strip().rstrip(".,")
     ok = cancelar_recordatorio_por_nombre(nombre)
     return (f"Recordatorio de {nombre} cancelado, senor." if ok
-            else f"No encontre ningun recordatorio llamado {nombre}, senor.")
+            else f"No encontre ningun recordatorio llamado {nombre}, señor.")
 
 def _cmd_perfil_ver(t, tags):
     perfil = perfil_como_texto()
     if not perfil:
-        return "No tengo ningun dato suyo guardado, senor."
+        return "No tengo ningun dato suyo guardado, señor."
     return perfil.replace("Datos del usuario:\n", "Lo que se de usted: ").replace("\n", ". ")
 
 def _cmd_perfil_borrar(t, tags):
     borrar_perfil()
     _prompt_cache["ts"] = 0.0
-    return "Perfil borrado, senor. Empezamos de cero."
+    return "Perfil borrado, señor. Empezamos de cero."
 
 def _cmd_apagar(t, tags):
-    hablar("Hasta luego, senor.")
+    hablar("Hasta luego, señor.")
     cerrar_sesion_y_guardar()
     sys.exit(0)
 
@@ -523,13 +523,13 @@ def _cmd_clima(t, tags):
 def _cmd_ha_on(t, tags):
     nombre = _extraer_nombre_dispositivo(t)
     if not nombre:
-        return "Que dispositivo desea encender, senor?"
+        return "Que dispositivo desea encender, señor?"
     return HA.encender(nombre)
 
 def _cmd_ha_off_dispositivo(t, tags):
     nombre = _extraer_nombre_dispositivo(t)
     if not nombre:
-        return "Que dispositivo desea apagar, senor?"
+        return "Que dispositivo desea apagar, señor?"
     return HA.apagar(nombre)
 
 def _cmd_ha_apagar_todo(t, tags):
@@ -557,7 +557,7 @@ def _cmd_ha_color(t, tags):
     color  = _extraer_color(t)
     nombre = _extraer_nombre_dispositivo(t)
     if not color:
-        return "No entendi el color que desea, senor."
+        return "No entendi el color que desea, señor."
     return HA.cambiar_color(nombre or "luz", color)
 
 def _cmd_ha_escena(t, tags):
@@ -906,9 +906,9 @@ def manejar_recordatorio(pregunta):
             log(f"Recordatorio #{rid} creado: {datos}")
         except Exception as e:
             log(f"Error agendando recordatorio: {e}")
-            hablar("Hubo un problema agendando el recordatorio, senor.")
+            hablar("Hubo un problema agendando el recordatorio, señor.")
     else:
-        hablar("No entendi bien el recordatorio, senor. Digame hora y que debo recordarle.")
+        hablar("No entendi bien el recordatorio, señor. Digame hora y que debo recordarle.")
     return True
 
 
@@ -976,7 +976,7 @@ def main():
                 log(f"Usuario: {pregunta}")
 
                 if not pregunta or len(pregunta.strip()) < 3:
-                    hablar("No te escuche bien, senor. Intentelo de nuevo.")
+                    hablar("No te escuche bien, señor. Intentelo de nuevo.")
                     time.sleep(0.8)
                     mic.vaciar_buffer()
                     continue
