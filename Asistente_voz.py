@@ -1021,7 +1021,7 @@ def main():
     except KeyboardInterrupt:
         log("Deteniendo asistente...")
         cerrar_sesion_y_guardar()
-        hablar("Hasta luego, senor.")
+        hablar("Hasta luego, señor.")
     finally:
         if mic:
             mic.cerrar()
