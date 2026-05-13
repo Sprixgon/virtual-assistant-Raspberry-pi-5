@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Asistente Nina — Raspberry Pi 5 (4GB)  v2
+# Asistente Nina — Raspberry Pi 5 (4GB)  v3
+# Cambios respecto a v2:
+#   - Integración con ml_rutinas.py (Machine Learning de rutinas domóticas)
+#   - El micrófono se activa automáticamente al preguntar sobre dispositivos
+#   - init_ha_db() ahora también inicializa tablas ML
+#   - El resto del código es idéntico a v2
 
 import os
 import sys
@@ -220,8 +225,17 @@ def aviso(texto, importante=False):
 
 
 # ============ ESCUCHAR CONFIRMACION ============
+# Esta función es el callback que reciben tanto ml_rutinas como homeassistant
+# para activar el micrófono y escuchar la respuesta del usuario.
 
 def escuchar_confirmacion(timeout=30):
+    """
+    Activa el micrófono y graba la respuesta del usuario.
+    Usada como callback por:
+      - memoria.py  (confirmación de recordatorios)
+      - homeassistant.py (anomalías estadísticas legacy)
+      - ml_rutinas.py   (anomalías ML — excepción / patrón emergente / nuevo patrón)
+    """
     if _mic_global is None:
         return None
     acquired = _mic_lock.acquire(blocking=False)
@@ -572,39 +586,27 @@ _PASA_RECORDATORIO = object()
 
 # ── Tabla de comandos ────────────────────────────────────────────────────────
 _CMD_TABLE = [
-    # Recordatorios
     (("TAG_CREAR_REC", "TAG_REC_VER"), lambda t, tags: _PASA_RECORDATORIO),
     (("TAG_CANCELA",   "TAG_REC_VER"), _cmd_rec_cancelar),
     (("TAG_REC_VER",   "TAG_SIGUIENTE"), _cmd_rec_siguiente),
     (("TAG_REC_VER",   "TAG_HOY"),       _cmd_rec_hoy),
     (("TAG_REC_VER",),                   _cmd_rec_listar),
-    # Perfil
     (("TAG_PERFIL", "TAG_CANCELA"), _cmd_perfil_borrar),
     (("TAG_PERFIL",),               _cmd_perfil_ver),
-    # Clima / hora / fecha
     (("TAG_CLIMA",),  _cmd_clima),
     (("TAG_HORA",),   _cmd_hora),
     (("TAG_FECHA",),  _cmd_fecha),
-    # Calculadora
     (("TAG_CALC",),   _cmd_calc),
-    # Home Assistant — apagar todo (primero, antes de apagar dispositivo especifico)
     (("TAG_HA_OFF", "TAG_HA_TODO"),              _cmd_ha_apagar_todo),
     (("TAG_HA_OFF", "TAG_HA_LUZ", "TAG_HA_TODO"), _cmd_ha_apagar_todo),
-    # Encender/apagar dispositivo especifico
     (("TAG_HA_ON",),    _cmd_ha_on),
     (("TAG_HA_OFF",),   _cmd_ha_off_dispositivo),
-    # Estado detallado
     (("TAG_HA_ESTADO",), _cmd_ha_estado),
-    # Lista dispositivos
     (("TAG_HA_LISTA",),  _cmd_ha_lista),
-    # Brillo y color
     (("TAG_HA_BRILLO",), _cmd_ha_brillo),
     (("TAG_HA_COLOR",),  _cmd_ha_color),
-    # Escenas
     (("TAG_HA_ESCENA",), _cmd_ha_escena),
-    # Rutina / analisis
     (("TAG_HA_RUTINA",), _cmd_ha_rutina),
-    # Apagar Nina
     (("TAG_APAGAR",),    _cmd_apagar),
 ]
 
@@ -942,7 +944,8 @@ def main():
     global _mic_global
 
     init_db()
-    HA.init_ha_db()   # tabla device_usage
+    # init_ha_db ahora también llama ML.init_ml_db() internamente
+    HA.init_ha_db()
 
     if not iniciar_servidor():
         sys.exit(1)
@@ -952,12 +955,16 @@ def main():
         mic         = Microfono()
         _mic_global = mic
 
+        # init_scheduler recibe escuchar_confirmacion como callback de micrófono
+        # para recordatorios con confirmación
         init_scheduler(aviso, escuchar_confirmacion)
 
-        # Monitor de anomalias HA
         if HA.verificar_conexion():
+            # init_monitor arranca tanto el monitor estadístico legacy
+            # como el monitor ML (ml_rutinas.init_ml_monitor)
+            # Ambos usan escuchar_confirmacion para activar el micrófono
             HA.init_monitor(aviso, escuchar_confirmacion)
-            log("Home Assistant conectado. Monitor de anomalias activo.")
+            log("Home Assistant conectado. Monitores estadístico + ML activos.")
         else:
             log("Home Assistant no disponible. Continuo sin HA.")
 
@@ -983,7 +990,6 @@ def main():
 
                 extraer_y_guardar_perfil(pregunta)
 
-                # 1. Comandos directos (incluye HA)
                 respuesta_directa = manejar_comando_directo(pregunta)
                 if respuesta_directa:
                     hablar(respuesta_directa)
@@ -991,13 +997,11 @@ def main():
                     mic.vaciar_buffer()
                     continue
 
-                # 2. Recordatorios
                 if manejar_recordatorio(pregunta):
                     time.sleep(0.8)
                     mic.vaciar_buffer()
                     continue
 
-                # 3. LLM
                 log("Pensando...")
                 respuesta = consultar_qwen(pregunta)
 
