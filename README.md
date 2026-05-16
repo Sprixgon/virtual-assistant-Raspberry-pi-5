@@ -15,12 +15,20 @@ El modelo Qwen 0.5B cuantizado a 4 bits está diseñado para entornos de muy baj
 Su nivel de inteligencia es básico, adecuado para tareas simples como ejecución de comandos, respuestas cortas o automatización ligera. Aunque su capacidad de razonamiento y contexto es limitada frente a modelos más grandes, su bajo consumo lo convierte en una excelente opción para soluciones rápidas y ligeras en hardware restringido.
 
 
+### Asistente V1 LOCAL
+- [Asistente_voz.py](./Asistente_voz.py)
+- [memoria.py](./memoria.py)
+- [homeassistant.py](./homeassistant.py)
+- [ML_rutinas.py](./ML_rutinas.py)
+- [.env/nina](~/.env_nina)
+
+### Asistente V2 HIBRIDO (openrouter) 
 se debe tener estos archivos para el funcionamiento del asistente:
 - [Asistente_voz.py](./Asistente_voz.py)
 - [memoria.py](./memoria.py)
 - [homeassistant.py](./homeassistant.py)
 - [.env/nina](~/.env_nina)
-- [ML_rutinas.py](./ML_ritinas.py)
+- [ML_rutinas.py](./ML_rutinas.py)
 
 junto con las respectivas carpetas de cada modulo:
 - llama.cpp
