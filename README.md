@@ -20,6 +20,7 @@ se debe tener estos archivos para el funcionamiento del asistente:
 - [memoria.py](./memoria.py)
 - [homeassistant.py](./homeassistant.py)
 - [.env/nina](~/.env_nina)
+- [ML_
 
 junto con las respectivas carpetas de cada modulo:
 - llama.cpp
