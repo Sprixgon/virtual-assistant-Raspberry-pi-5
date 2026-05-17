@@ -412,7 +412,8 @@ def resumen_rutina() -> str:
     for e in devs:
         eid  = e["entity_id"]
         name = _nombre(e)
-        desc = ML.resumen_rutina_ml(eid, name)
+        device_id = ML._obtener_o_crear_device_id(eid, name)
+        desc = ML.resumen_rutina_ml(device_id)
         if "no tengo suficiente" not in desc.lower():
             descripciones.append(desc)
         else:
