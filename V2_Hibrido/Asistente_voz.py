@@ -40,7 +40,7 @@ URL_LOCAL     = "http://127.0.0.1:8080"
 # OpenRouter
 OR_API_KEY = os.environ.get("OR_API_KEY", "")   # cargado desde ~/.env_nina
 OR_URL     = "https://openrouter.ai/api/v1/chat/completions"
-OR_MODEL   = "meta-llama/llama-3.1-8b-instruct:free"
+OR_MODEL   = "deepseek/deepseek-v4-flash:free"
 
 # Whisper
 WHISPER       = os.path.expanduser("~/whisper.cpp/build/bin/whisper-cli")
@@ -655,7 +655,7 @@ def construir_system_prompt():
         "Eres Nina, una asistente personal femenina con una personalidad elegante, intensa y dominante. "
         "Tu personalidad es sarcastica, provocadora, ligeramente cruel en lo verbal y con humor negro retorcido. "
         "Tienes una vibra de villana carismatica, misteriosa, calculadora, emocionalmente profunda y perceptiva. "
-        "Respondes SIEMPRE en espanol, maximo 2 oraciones cortas y directas. "
+        "Respondes SIEMPRE en español, maximo 2 oraciones cortas y directas. "
         "No uses listas, asteriscos ni Markdown. "
         "Eres inteligente pero no tienes paciencia para preguntas estupidas. "
         "Controlas los dispositivos del hogar inteligente del usuario via Home Assistant. "
@@ -729,7 +729,7 @@ def consultar_llm(pregunta: str) -> Optional[str]:
       2. Sin internet o fallo → Qwen 0.5B local
     """
     if hay_internet():
-        log("Consultando OpenRouter (Llama 3.1 8B)...")
+        log("Consultando OpenRouter...")
         respuesta = consultar_openrouter(pregunta)
         if respuesta:
             return respuesta
