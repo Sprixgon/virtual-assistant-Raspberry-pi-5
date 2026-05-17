@@ -16,19 +16,19 @@ Su nivel de inteligencia es básico, adecuado para tareas simples como ejecució
 
 
 ### Asistente V1 LOCAL
-- [Asistente_voz.py](./Asistente_voz.py)
-- [memoria.py](./memoria.py)
-- [homeassistant.py](./homeassistant.py)
-- [ML_rutinas.py](./ML_rutinas.py)
+- [Asistente_voz.py](.V1/Asistente_voz.py)
+- [memoria.py](.V1/memoria.py)
+- [homeassistant.py](.V1/homeassistant.py)
+- [ML_rutinas.py](.V1/ML_rutinas.py)
 - [.env/nina](~/.env_nina)
 
 ### Asistente V2 HIBRIDO (openrouter) 
 se debe tener estos archivos para el funcionamiento del asistente:
-- [Asistente_voz.py](./Asistente_voz.py)
-- [memoria.py](./memoria.py)
-- [homeassistant.py](./homeassistant.py)
+- [Asistente_voz.py](.V2_Hibrido/Asistente_voz.py)
+- [memoria.py](.V2_Hibrido/memoria.py)
+- [homeassistant.py](.V2_Hibrido/homeassistant.py)
 - [.env/nina](~/.env_nina)
-- [ML_rutinas.py](./ML_rutinas.py)
+- [ML_rutinas.py](.V2_Hibrido/ML_rutinas.py)
 
 junto con las respectivas carpetas de cada modulo:
 - llama.cpp
