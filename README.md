@@ -23,8 +23,9 @@ Su nivel de inteligencia es básico, adecuado para tareas simples como ejecució
 - [.env/nina](~/.env_nina)
 
 ### Asistente V2 HIBRIDO (openrouter) 
-se debe tener estos archivos para el funcionamiento del asistente:
-e debe revisar en [https://openrouter.ai] los modelos gratis disponibles, en este caso se utilizo: deepseek/deepseek-v4-flash:free
+
+se debe revisar en https://openrouter.ai los modelos gratis disponibles, en este caso se utilizo: deepseek/deepseek-v4-flash:free
+
 - [Asistente_voz.py](./V2_Hibrido/Asistente_voz.py)
 - [memoria.py](./V2_Hibrido/memoria.py)
 - [homeassistant.py](./V2_Hibrido/homeassistant.py)
