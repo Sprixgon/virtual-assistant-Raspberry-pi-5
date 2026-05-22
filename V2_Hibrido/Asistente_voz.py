@@ -476,7 +476,7 @@ def _calcular_expresion(texto_norm):
                 a = float(m.group(1).replace(',', '.'))
                 b = float(m.group(2).replace(',', '.'))
                 r = op(a, b)
-                if r is None: return "No se puede dividir entre cero, senor."
+                if r is None: return "No se puede dividir entre cero, señor."
                 r = int(r) if r == int(r) else round(r, 4)
                 return f"{a} {nombre} {b} es {r}."
             except Exception:
@@ -505,7 +505,7 @@ def _obtener_clima_async(ciudad, ref):
         desc = _CODIGOS_CLIMA.get(cw["weathercode"], "clima variable")
         ref[0] = f"En {r['name']}: {cw['temperature']} grados, {desc}, viento a {cw['windspeed']} km/h."
     except Exception as e:
-        log(f"Error clima: {e}"); ref[0] = "No pude obtener el clima, senor."
+        log(f"Error clima: {e}"); ref[0] = "No pude obtener el clima, señor."
 
 def _obtener_clima(ciudad):
     ref = [None]
@@ -528,7 +528,7 @@ def _cmd_fecha(t, tags, orig=""):
     meses = ["enero","febrero","marzo","abril","mayo","junio",
              "julio","agosto","septiembre","octubre","noviembre","diciembre"]
     hoy = _dt.now()
-    return f"Hoy es {dias[hoy.weekday()]} {hoy.day} de {meses[hoy.month-1]} de {hoy.year}, senor."
+    return f"Hoy es {dias[hoy.weekday()]} {hoy.day} de {meses[hoy.month-1]} de {hoy.year}, señor."
 
 def _cmd_rec_listar(t, tags, orig=""):
     activos = listar_recordatorios_activos()
@@ -556,7 +556,7 @@ def _cmd_rec_cancelar(t, tags, orig=""):
     if not m: return "Digame que recordatorio cancelar, señor."
     nombre = m.group(1).strip().rstrip(".,")
     ok = cancelar_recordatorio_por_nombre(nombre)
-    return (f"Recordatorio de {nombre} cancelado, senor." if ok
+    return (f"Recordatorio de {nombre} cancelado, señor." if ok
             else f"No encontre ningun recordatorio llamado {nombre}, señor.")
 
 def _cmd_perfil_ver(t, tags, orig=""):
