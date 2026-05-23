@@ -2,7 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 homeassistant.py — Control inteligente de dispositivos via Home Assistant REST API para Nina.
-v3: integración con ml_rutinas.py para análisis predictivo de rutinas.
+v4: fixes de conexión y polling activo.
+
+Fixes:
+  - Fix 3: retry con backoff exponencial en conexión inicial
+  - Fix 4: reconexión automática si HA se cae durante el uso
+  - Fix 5: polling activo de estados cada 5 min independiente de actividad
 
 Configuración en ~/.env_nina:
     HA_TOKEN=tu_token_aqui
@@ -10,6 +15,7 @@ Configuración en ~/.env_nina:
     HA_MONITOR_INTERVAL=10
     HA_ANOMALY_TOLERANCE=45
     HA_MIN_DIAS=3
+    HA_POLLING_INTERVAL=300     ← nuevo (segundos, default 300 = 5 min)
 """
 
 import os
@@ -49,6 +55,7 @@ HA_TOKEN            = _ENV.get("HA_TOKEN", "")
 HA_MONITOR_INTERVAL = int(_ENV.get("HA_MONITOR_INTERVAL", "10"))
 HA_ANOMALY_TOL      = int(_ENV.get("HA_ANOMALY_TOLERANCE", "45"))
 HA_MIN_DIAS         = int(_ENV.get("HA_MIN_DIAS", "3"))
+HA_POLLING_INTERVAL = int(_ENV.get("HA_POLLING_INTERVAL", "300"))  # Fix 5
 
 _HEADERS = {
     "Authorization": f"Bearer {HA_TOKEN}",
@@ -56,6 +63,15 @@ _HEADERS = {
 }
 TIMEOUT = 5
 DB_PATH = "/home/juan/nina_memoria.db"
+
+# ─── Estado de conexión ───────────────────────────────────────────────────────
+# Fix 3 y Fix 4 usan estas variables para saber si HA está disponible
+# y evitar llamadas inútiles cuando está caído.
+
+_ha_conectado      = False   # True cuando la conexión está verificada
+_ha_conectado_lock = threading.Lock()
+_aviso_anomalia_fn    = None
+_escuchar_anomalia_fn = None
 
 # ─── Normalización ────────────────────────────────────────────────────────────
 
@@ -78,7 +94,6 @@ def _norm(texto: str) -> str:
     palabras = [_FONETICO.get(p, p) for p in s.split()]
     return " ".join(palabras)
 
-
 # ─── BD ───────────────────────────────────────────────────────────────────────
 
 def init_ha_db():
@@ -100,6 +115,8 @@ def init_ha_db():
     con.commit()
     con.close()
     ML.init_ml_db()
+    # Fix 1: cerrar sesiones huérfanas de ejecuciones anteriores
+    ML.cerrar_sesiones_huerfanas()
 
 
 def _registrar_evento_legacy(entity_id: str, name: str, state: str):
@@ -115,7 +132,6 @@ def _registrar_evento_legacy(entity_id: str, name: str, state: str):
         con.close()
     except Exception as e:
         print(f"[HA] Error legacy: {e}")
-
 
 # ─── Cache de entidades ───────────────────────────────────────────────────────
 
@@ -160,6 +176,11 @@ def _cargar_entidades(forzar: bool = False) -> list[dict]:
 
         data = _get("states")
         if not data:
+            # Si falla la carga, marcar HA como desconectado para que
+            # el watchdog (Fix 4) intente reconectar
+            with _ha_conectado_lock:
+                global _ha_conectado
+                _ha_conectado = False
             return _cache_entidades
 
         nuevas = [
@@ -176,7 +197,6 @@ def _cargar_entidades(forzar: bool = False) -> list[dict]:
                 if state in ("on", "off"):
                     _registrar_evento_legacy(eid, _nombre(e), state)
 
-                # Registrar sesión para ML
                 if state == "on" and prev != "on":
                     ML.registrar_encendido(eid, _nombre(e))
                 elif state == "off" and prev == "on":
@@ -240,7 +260,7 @@ def _llamar_servicio(dominio: str, servicio: str,
                      entity_id: str, extras: dict = {}) -> bool:
     payload   = {"entity_id": entity_id, **extras}
     resultado = _post(f"services/{dominio}/{servicio}", payload)
-    _cargar_entidades(forzar=True)   # forzar detección de cambio de estado
+    _cargar_entidades(forzar=True)
     return resultado is not None
 
 
@@ -401,7 +421,7 @@ def activar_escena(texto_norm: str) -> str:
     return _respuesta("activada", ok, fail)
 
 
-# ─── Rutinas (ML + fallback estadístico) ─────────────────────────────────────
+# ─── Rutinas ─────────────────────────────────────────────────────────────────
 
 def resumen_rutina() -> str:
     devs = _todas_las_entidades()
@@ -453,28 +473,111 @@ def _resumen_estadistico(entity_id: str, name: str) -> str:
     return f"{name}: normalmente encendido hacia las {h:02d}:{m:02d}."
 
 
-def verificar_conexion() -> bool:
-    data = _get("config")
-    if data is not None and "location_name" in data:
-        print(f"[HA] Conectado en {HA_URL}")
-        return True
+# ─── Fix 3: verificar_conexion con retry + backoff exponencial ───────────────
+
+def verificar_conexion(max_intentos: int = 6, espera_base: float = 5.0) -> bool:
+    """
+    Intenta conectar a HA con backoff exponencial.
+    Esperas: 5s, 10s, 20s, 40s, 80s, 160s (máx ~5 min en total).
+    Devuelve True en cuanto conecta, False si agota los intentos.
+    """
+    global _ha_conectado
+    for intento in range(1, max_intentos + 1):
+        data = _get("config")
+        if data is not None and "location_name" in data:
+            with _ha_conectado_lock:
+                _ha_conectado = True
+            print(f"[HA] Conectado en {HA_URL} (intento {intento})")
+            return True
+        espera = espera_base * (2 ** (intento - 1))
+        print(f"[HA] Intento {intento}/{max_intentos} fallido. "
+              f"Reintentando en {espera:.0f}s...")
+        time.sleep(espera)
+    print(f"[HA] No se pudo conectar tras {max_intentos} intentos.")
+    with _ha_conectado_lock:
+        _ha_conectado = False
     return False
 
 
-# ─── Monitor (estadístico legacy como fallback + ML como principal) ───────────
+# ─── Fix 4: watchdog de reconexión automática ────────────────────────────────
+
+def _watchdog_reconexion():
+    """
+    Hilo daemon que verifica cada 60 segundos si HA sigue respondiendo.
+    Si detecta caída, intenta reconectar con backoff.
+    Si reconecta, reactiva el monitor y el polling.
+    """
+    global _ha_conectado
+    time.sleep(120)   # esperar 2 min antes del primer check para no interferir con el arranque
+    while True:
+        time.sleep(60)
+        with _ha_conectado_lock:
+            estaba_conectado = _ha_conectado
+
+        data = _get("config")
+        ahora_conectado = data is not None and "location_name" in data
+
+        if estaba_conectado and not ahora_conectado:
+            print("[HA Watchdog] Conexión perdida. Intentando reconectar...")
+            with _ha_conectado_lock:
+                _ha_conectado = False
+            # Reintentar con backoff (hasta ~5 min)
+            reconectado = verificar_conexion(max_intentos=5, espera_base=10.0)
+            if reconectado:
+                print("[HA Watchdog] Reconexión exitosa.")
+                # Forzar recarga del cache para detectar cambios de estado
+                # que ocurrieron mientras HA estuvo caído
+                _cargar_entidades(forzar=True)
+            else:
+                print("[HA Watchdog] No se pudo reconectar. Reintentando en 60s.")
+
+        elif not estaba_conectado and ahora_conectado:
+            # Reconexión detectada por el watchdog (HA volvió solo)
+            print("[HA Watchdog] HA disponible de nuevo.")
+            with _ha_conectado_lock:
+                _ha_conectado = True
+            _cargar_entidades(forzar=True)
+
+
+# ─── Fix 5: polling activo independiente de actividad del usuario ────────────
+
+def _polling_estados():
+    """
+    Hilo daemon que refresca los estados de HA cada HA_POLLING_INTERVAL segundos
+    (default 5 min) sin depender de que el usuario interactúe con Nina.
+
+    Esto garantiza que encendidos/apagados de dispositivos se registren aunque
+    nadie le hable a Nina durante ese tiempo.
+    """
+    # Esperar a que el arranque termine antes del primer poll
+    time.sleep(30)
+    while True:
+        time.sleep(HA_POLLING_INTERVAL)
+        with _ha_conectado_lock:
+            conectado = _ha_conectado
+        if not conectado:
+            continue   # no intentar si sabemos que HA está caído
+        try:
+            _cargar_entidades(forzar=True)
+            print(f"[HA Polling] Estados actualizados "
+                  f"({time.strftime('%H:%M:%S')})")
+        except Exception as e:
+            print(f"[HA Polling] Error: {e}")
+
+
+# ─── Monitor (estadístico legacy + ML) ───────────────────────────────────────
 
 _monitor_thread:       Optional[threading.Thread] = None
-_aviso_anomalia_fn     = None
-_escuchar_anomalia_fn  = None
 _anomalias_preguntadas: set[str] = set()
 
 
 def init_monitor(aviso_callback, escuchar_callback):
     """
-    Inicia ambos monitores:
-      - Monitor estadístico legacy: dispositivos en cold start (sin modelo ML aún)
-      - Monitor ML: dispositivos con >= MIN_SESIONES sesiones completas
-    El micrófono se activa automáticamente en ambos casos vía escuchar_callback.
+    Inicia:
+      - Monitor estadístico legacy (cold start)
+      - Monitor ML (dispositivos con modelo entrenado)
+      - Watchdog de reconexión (Fix 4)
+      - Polling activo de estados (Fix 5)
     """
     global _aviso_anomalia_fn, _escuchar_anomalia_fn, _monitor_thread
 
@@ -487,7 +590,21 @@ def init_monitor(aviso_callback, escuchar_callback):
     _monitor_thread.start()
 
     ML.init_ml_monitor(aviso_callback, escuchar_callback)
-    print(f"[HA] Monitor estadístico (c/{HA_MONITOR_INTERVAL}min) + Monitor ML activos.")
+
+    # Fix 4: watchdog de reconexión
+    threading.Thread(
+        target=_watchdog_reconexion, daemon=True, name="ha-watchdog"
+    ).start()
+
+    # Fix 5: polling activo
+    threading.Thread(
+        target=_polling_estados, daemon=True, name="ha-polling"
+    ).start()
+
+    print(
+        f"[HA] Monitor estadístico (c/{HA_MONITOR_INTERVAL}min) + "
+        f"Monitor ML + Watchdog + Polling (c/{HA_POLLING_INTERVAL}s) activos."
+    )
 
 
 def _bucle_monitor_legacy():
@@ -543,6 +660,11 @@ def _chequear_anomalias_legacy():
     if _aviso_anomalia_fn is None:
         return
 
+    # No chequear si HA está desconectado
+    with _ha_conectado_lock:
+        if not _ha_conectado:
+            return
+
     entidades   = _cargar_entidades()
     ahora       = datetime.now()
     hora_actual = ahora.hour + ahora.minute / 60
@@ -555,7 +677,6 @@ def _chequear_anomalias_legacy():
         entity_id = e["entity_id"]
         name      = _nombre(e)
 
-        # Solo si el modelo ML no está disponible todavía (cold start)
         if ML._cargar_modelo(entity_id) is not None:
             continue
         if _dias_legacy(entity_id) < HA_MIN_DIAS:
@@ -581,7 +702,6 @@ def _chequear_anomalias_legacy():
             )
             _aviso_anomalia_fn(mensaje, importante=True)
 
-            # ── Micrófono activado automáticamente por escuchar_callback ──────
             respuesta = _escuchar_anomalia_fn(timeout=30)
 
             if respuesta:
@@ -600,9 +720,13 @@ def _chequear_anomalias_legacy():
                           else f"No pude apagar {name}, señor."
                     _aviso_anomalia_fn(msg, importante=False)
                 elif dice_si:
-                    _aviso_anomalia_fn("Entendido, lo dejo encendido, señor.", importante=False)
+                    _aviso_anomalia_fn(
+                        "Entendido, lo dejo encendido, señor.", importante=False
+                    )
                 else:
                     _anomalias_preguntadas.discard(entity_id)
-                    _aviso_anomalia_fn("No entendí bien. Lo dejo como está, señor.", importante=False)
+                    _aviso_anomalia_fn(
+                        "No entendí bien. Lo dejo como está, señor.", importante=False
+                    )
 
             time.sleep(5)
