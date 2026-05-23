@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Asistente Nina — Raspberry Pi 5 (4GB)  v4
-# Cambios:
-#   - Sistema híbrido: OpenRouter (Llama 3.1 8B) como principal
-#   - Qwen 0.5B local como fallback sin internet
-#   - spaCy para reconocimiento de intenciones más natural
-#   - ml_rutinas.py con variables 100% numéricas
+# Asistente Nina — Raspberry Pi 5 (4GB)  v5
+# Cambios v5:
+#   - Qwen local: se inicia SOLO si no hay internet al arrancar,
+#     se levanta automáticamente cuando se pierde la conexión y
+#     se apaga cuando la conexión se restablece (ahorro de RAM).
+#   - Saludo matutino configurable: hora fija en perfil o primer
+#     wake-word del día. Incluye dato histórico + toque Nina.
+#   - Comando "¿cuál es tu IP?" / "dime tu dirección IP".
 
 import os, sys, time, wave, struct, random, subprocess
 import requests, re, select, math, json, threading
@@ -28,21 +30,30 @@ from memoria import (
     listar_recordatorios_activos, obtener_recordatorios_hoy,
     obtener_siguiente_recordatorio,
     parsear_recordatorio_nuevo, detectar_con_confirmacion, obtener_dato,
+    guardar_dato,
 )
 import homeassistant as HA
 
 # ============ CONFIGURACION ============
-# Modelos locales
 MODELO_LOCAL  = os.path.expanduser("~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 MODELO_BACKUP = os.path.expanduser("~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf")
 URL_LOCAL     = "http://127.0.0.1:8080"
 
-# OpenRouter
-OR_API_KEY = os.environ.get("OR_API_KEY", "")   # cargado desde ~/.env_nina
+OR_API_KEY = os.environ.get("OR_API_KEY", "")
 OR_URL     = "https://openrouter.ai/api/v1/chat/completions"
-OR_MODEL   = "deepseek/deepseek-v4-flash:free"
+OR_MODELS = [
+    "openrouter/free",
+    "meta-llama/llama-3.1-8b-instruct:free",
+    "mistralai/mistral-7b-instruct:free",
+    "google/gemma-3-4b-it:free",
+    "deepseek/deepseek-v4-flash:free",
+    "qwen/qwen-2.5-7b-instruct:free",
+    "nvidia/nemotron-3-super-120b-a12b:free",
+]
+_or_model_idx = 0   # índice del modelo activo actualmente
+_or_model_lock = threading.Lock()
 
-# Whisper
+
 WHISPER       = os.path.expanduser("~/whisper.cpp/build/bin/whisper-cli")
 WHISPER_MODEL = os.path.expanduser("~/whisper.cpp/models/ggml-base.bin")
 
@@ -79,6 +90,19 @@ _prompt_cache     = {"texto": "", "ts": 0.0}
 _PROMPT_CACHE_TTL = 60.0
 _beep_cache: dict = {}
 
+# ── Gestión dinámica del servidor local ──────────────────────────────────────
+# _servidor_local_activo: True cuando llama-server está corriendo.
+# _servidor_local_lock: mutex para _iniciar/_apagar desde distintos hilos.
+_servidor_local_activo = False
+_servidor_local_lock   = threading.Lock()
+_servidor_local_proc   = None   # referencia al Popen del servidor
+
+# ── Saludo matutino ───────────────────────────────────────────────────────────
+# Hora configurada como "HH:MM" en el perfil con clave "hora_despertar".
+# Si no está configurada, se usa el primer wake-word entre las 05:00 y las 11:59.
+_saludo_dado_hoy   = False   # evita repetir el saludo en el mismo día
+_saludo_lock       = threading.Lock()
+
 # ============ CARGA DE ENV ============
 def _cargar_env():
     global OR_API_KEY
@@ -103,9 +127,6 @@ def hay_internet(host="8.8.8.8", timeout=2) -> bool:
         return False
 
 # ============ SPACY — RECONOCIMIENTO DE INTENCIONES ============
-# spaCy permite reconocimiento más natural y flexible que regex puro.
-# Si no está instalado, cae al sistema de tags original como fallback.
-
 _nlp = None
 _spacy_disponible = False
 
@@ -124,7 +145,6 @@ def _iniciar_spacy():
         log("spaCy no instalado. Usando sistema de tags como fallback.")
         _spacy_disponible = False
 
-# Mapa de intenciones spaCy — lemmas clave → intención
 _INTENCIONES_SPACY = {
     "encender":    ["encender", "prender", "activar", "subir", "iluminar"],
     "apagar":      ["apagar", "desactivar", "bajar", "quitar", "cortar", "parar"],
@@ -142,14 +162,10 @@ _INTENCIONES_SPACY = {
     "calcular":    ["calcular", "sumar", "restar", "multiplicar", "dividir", "cuánto"],
     "perfil":      ["perfil", "dato", "saber", "guardar", "memoria"],
     "apagarse":    ["adiós", "chao", "salir", "cerrar", "hasta"],
+    "ip":          ["ip", "dirección", "red", "address"],
 }
 
 def _detectar_intencion_spacy(texto: str) -> set[str]:
-    """
-    Usa spaCy para detectar intenciones por lematización.
-    Más robusto que comparar strings exactos — "encendí", "enciéndelo",
-    "prendiste" → todos llevan al lemma "encender".
-    """
     if not _spacy_disponible or _nlp is None:
         return set()
     doc       = _nlp(texto.lower())
@@ -162,15 +178,12 @@ def _detectar_intencion_spacy(texto: str) -> set[str]:
     return intenciones, entidades
 
 def _extraer_dispositivo_spacy(texto: str) -> str:
-    """Extrae el nombre del dispositivo usando entidades de spaCy."""
     if not _spacy_disponible or _nlp is None:
         return ""
     doc = _nlp(texto)
-    # Preferir entidades nombradas (lugares, objetos)
     for ent in doc.ents:
         if ent.label_ in ("MISC", "LOC", "ORG", "PRODUCT"):
             return ent.text.lower()
-    # Fallback: sustantivos que no son stopwords
     sustantivos = [t.text.lower() for t in doc
                    if t.pos_ in ("NOUN", "PROPN") and not t.is_stop]
     return " ".join(sustantivos[:3]) if sustantivos else ""
@@ -309,10 +322,6 @@ class Microfono:
 # ============ ESCUCHAR CONFIRMACION ============
 
 def escuchar_confirmacion(timeout=30):
-    """
-    Activa el micrófono y graba la respuesta del usuario.
-    Callback compartido por: memoria.py, homeassistant.py, ml_rutinas.py
-    """
     if _mic_global is None: return None
     acquired = _mic_lock.acquire(blocking=False)
     if not acquired:
@@ -348,6 +357,109 @@ def escuchar_confirmacion(timeout=30):
     finally:
         _mic_lock.release()
 
+# ============ GESTIÓN DINÁMICA DEL SERVIDOR LOCAL ============
+#
+#  Lógica:
+#  - Al arrancar: si hay internet NO se levanta Qwen (ahorra ~500MB RAM).
+#  - Un hilo watchdog revisa la conexión cada 60 segundos:
+#      • Perdida de internet  → inicia Qwen si no estaba activo.
+#      • Recuperación         → mata Qwen para liberar memoria.
+#  - consultar_local() siempre verifica _servidor_local_activo antes de llamar.
+
+def _modelo_local_disponible():
+    if os.path.exists(MODELO_LOCAL):  return MODELO_LOCAL
+    if os.path.exists(MODELO_BACKUP): return MODELO_BACKUP
+    return None
+
+def _servidor_respondiendo() -> bool:
+    try:
+        return requests.get(f"{URL_LOCAL}/health", timeout=2).status_code == 200
+    except Exception:
+        return False
+
+def _iniciar_servidor_local() -> bool:
+    """Levanta llama-server. Devuelve True si quedó operativo."""
+    global _servidor_local_activo, _servidor_local_proc
+    if _servidor_respondiendo():
+        _servidor_local_activo = True
+        log("Servidor local ya activo.")
+        return True
+    modelo = _modelo_local_disponible()
+    if not modelo:
+        log("ADVERTENCIA: No hay modelo local disponible.")
+        return False
+    log(f"Iniciando servidor local: {os.path.basename(modelo)}...")
+    _servidor_local_proc = subprocess.Popen(
+        ["nice", "-n", "5", "llama-server", "-m", modelo,
+         "--host", "127.0.0.1", "--port", "8080",
+         "-n", "100", "--ctx-size", "512",
+         "-b", "16", "--threads", "3", "--mlock"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(30):
+        time.sleep(1)
+        if _servidor_respondiendo():
+            _servidor_local_activo = True
+            log("Servidor local listo.")
+            return True
+    log("Servidor local no respondió en 30 s.")
+    return False
+
+def _apagar_servidor_local():
+    """Termina llama-server para liberar RAM."""
+    global _servidor_local_activo, _servidor_local_proc
+    if _servidor_local_proc:
+        try:
+            _servidor_local_proc.terminate()
+            _servidor_local_proc.wait(timeout=5)
+        except Exception:
+            pass
+        _servidor_local_proc = None
+    # Por si lo levantó otro proceso (arranque previo)
+    subprocess.run(["pkill", "-f", "llama-server"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _servidor_local_activo = False
+    log("Servidor local apagado (memoria liberada).")
+
+def _watchdog_conexion():
+    """
+    Hilo daemon que monitoriza la conexión cada 60 s.
+    - Sin internet  → levanta Qwen local.
+    - Con internet  → apaga Qwen local si estaba corriendo.
+    """
+    global _servidor_local_activo
+    ultimo_estado = hay_internet()
+    while True:
+        time.sleep(60)
+        estado_actual = hay_internet()
+        with _servidor_local_lock:
+            if not estado_actual and not _servidor_local_activo:
+                # Perdimos internet → necesitamos el modelo local
+                log("[Watchdog] Sin internet. Iniciando Qwen local...")
+                _iniciar_servidor_local()
+                hablar("Señor, perdí la conexión. Cambiando a modo offline.")
+            elif estado_actual and _servidor_local_activo:
+                # Recuperamos internet → liberamos RAM
+                log("[Watchdog] Conexión restablecida. Apagando Qwen local...")
+                _apagar_servidor_local()
+                hablar("Señor, la conexión se restableció. Volviendo a modo online.")
+        ultimo_estado = estado_actual
+
+def iniciar_servidor_local():
+    """
+    Punto de entrada original (llamado desde main).
+    Solo inicia Qwen si NO hay internet al arrancar.
+    El watchdog se encarga del resto.
+    """
+    with _servidor_local_lock:
+        if hay_internet():
+            log("Internet disponible — Qwen local en espera (no se inicia).")
+        else:
+            log("Sin internet al arrancar — iniciando Qwen local...")
+            _iniciar_servidor_local()
+    # Arrancar watchdog independientemente
+    threading.Thread(target=_watchdog_conexion, daemon=True, name="watchdog-inet").start()
+
 # ============ RECONOCIMIENTO DE COMANDOS (spaCy + tags) ============
 
 import unicodedata
@@ -378,6 +490,8 @@ _SINONIMOS = [
     ("TAG_HA_COLOR",  {"color","rojo","verde","azul","amarillo","naranja","morado","blanco","calido"}),
     ("TAG_HA_RUTINA", {"rutina","habitual","normalmente","costumbre","patron","horario","analiza","analisis"}),
     ("TAG_HA_LISTA",  {"lista","listar","dispositivos","aparatos"}),
+    # ── NUEVO: dirección IP ──────────────────────────────────────────────────
+    ("TAG_IP",        {"ip","direccion","red","network","address","raspberry","local"}),
 ]
 
 _SINO_COMPILED = [(tag, frozenset(p)) for tag, p in _SINONIMOS]
@@ -402,17 +516,11 @@ def _taggear(texto_norm):
     return frozenset(tags)
 
 def _taggear_con_spacy(texto: str) -> frozenset:
-    """
-    Combina tags clásicos + intenciones spaCy.
-    spaCy aporta robustez para variaciones morfológicas.
-    """
     t_norm = _normalizar(texto)
     tags   = set(_taggear(t_norm))
-
     if _spacy_disponible:
         resultado = _detectar_intencion_spacy(texto)
         intenciones = resultado[0] if isinstance(resultado, tuple) else resultado
-        # Mapear intenciones spaCy → tags del sistema
         mapa = {
             "encender":     "TAG_HA_ON",
             "apagar":       "TAG_HA_OFF",
@@ -430,23 +538,21 @@ def _taggear_con_spacy(texto: str) -> frozenset:
             "calcular":     "TAG_CALC",
             "perfil":       "TAG_PERFIL",
             "apagarse":     "TAG_APAGAR",
+            "ip":           "TAG_IP",
         }
         for intencion, tag in mapa.items():
             if intencion in intenciones:
                 tags.add(tag)
-
     return frozenset(tags)
 
 def _tiene(tags, *req): return all(t in tags for t in req)
 def _tiene_alguno(tags, *ops): return any(t in tags for t in ops)
 
 def _extraer_nombre_dispositivo(texto_norm, texto_original=""):
-    # Intentar con spaCy primero
     if _spacy_disponible and texto_original:
         nombre_spacy = _extraer_dispositivo_spacy(texto_original)
         if nombre_spacy:
             return nombre_spacy
-    # Fallback: filtrar stopwords
     palabras = [p for p in texto_norm.split() if p not in _HA_STOP]
     return " ".join(palabras)
 
@@ -518,6 +624,28 @@ def _ciudad_desde_texto(texto_norm):
     if m: return m.group(1).strip()
     return obtener_dato("ciudad") or "Villavicencio"
 
+# ── Dirección IP local ────────────────────────────────────────────────────────
+
+def _obtener_ip_local() -> str:
+    """
+    Devuelve la IP de la Raspberry Pi en la red local.
+    Usa un socket UDP sin enviar datos para descubrir la interfaz activa.
+    Fallback a hostname si falla.
+    """
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        pass
+    # Fallback: hostname
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except Exception:
+        return "No pude determinar la IP, señor."
+
 # ── Handlers ─────────────────────────────────────────────────────────────────
 
 def _cmd_hora(t, tags, orig=""): return f"Son las {time.strftime('%H:%M')}, señor."
@@ -529,6 +657,10 @@ def _cmd_fecha(t, tags, orig=""):
              "julio","agosto","septiembre","octubre","noviembre","diciembre"]
     hoy = _dt.now()
     return f"Hoy es {dias[hoy.weekday()]} {hoy.day} de {meses[hoy.month-1]} de {hoy.year}, señor."
+
+def _cmd_ip(t, tags, orig=""):
+    ip = _obtener_ip_local()
+    return f"Mi dirección IP en la red local es {ip}, señor."
 
 def _cmd_rec_listar(t, tags, orig=""):
     activos = listar_recordatorios_activos()
@@ -609,17 +741,23 @@ def _cmd_ha_escena(t, tags, orig=""): return HA.activar_escena(t)
 _PASA_RECORDATORIO = object()
 
 _CMD_TABLE = [
+    # ── IP (antes de cualquier otro para no confundir con otros tags) ────────
+    (("TAG_IP",),                     _cmd_ip),
+    # ── Recordatorios ────────────────────────────────────────────────────────
     (("TAG_CREAR_REC","TAG_REC_VER"), lambda t,tags,orig: _PASA_RECORDATORIO),
     (("TAG_CANCELA","TAG_REC_VER"),   _cmd_rec_cancelar),
     (("TAG_REC_VER","TAG_SIGUIENTE"), _cmd_rec_siguiente),
     (("TAG_REC_VER","TAG_HOY"),       _cmd_rec_hoy),
     (("TAG_REC_VER",),                _cmd_rec_listar),
+    # ── Perfil ────────────────────────────────────────────────────────────────
     (("TAG_PERFIL","TAG_CANCELA"),    _cmd_perfil_borrar),
     (("TAG_PERFIL",),                 _cmd_perfil_ver),
+    # ── Información ──────────────────────────────────────────────────────────
     (("TAG_CLIMA",),                  _cmd_clima),
     (("TAG_HORA",),                   _cmd_hora),
     (("TAG_FECHA",),                  _cmd_fecha),
     (("TAG_CALC",),                   _cmd_calc),
+    # ── Home Assistant ────────────────────────────────────────────────────────
     (("TAG_HA_OFF","TAG_HA_TODO"),              _cmd_ha_apagar_todo),
     (("TAG_HA_OFF","TAG_HA_LUZ","TAG_HA_TODO"), _cmd_ha_apagar_todo),
     (("TAG_HA_ON",),    _cmd_ha_on),
@@ -630,12 +768,13 @@ _CMD_TABLE = [
     (("TAG_HA_COLOR",), _cmd_ha_color),
     (("TAG_HA_ESCENA",),_cmd_ha_escena),
     (("TAG_HA_RUTINA",),_cmd_ha_rutina),
+    # ── Sistema ───────────────────────────────────────────────────────────────
     (("TAG_APAGAR",),   _cmd_apagar),
 ]
 
 def manejar_comando_directo(pregunta):
     t    = _normalizar(pregunta)
-    tags = _taggear_con_spacy(pregunta)   # spaCy + tags clásicos combinados
+    tags = _taggear_con_spacy(pregunta)
     log(f"[CMD] norm='{t}'  tags={sorted(tags)}")
     for requeridos, handler in _CMD_TABLE:
         if _tiene(tags, *requeridos):
@@ -669,38 +808,67 @@ def construir_system_prompt():
 # ============ LLM HÍBRIDO ============
 
 def consultar_openrouter(pregunta: str) -> Optional[str]:
-    """Llama a OpenRouter con Llama 3.1 8B. Modelo principal."""
-    if not OR_API_KEY:
-        log("OR_API_KEY no configurado.")
-        return None
-    try:
-        resp = requests.post(
-            OR_URL,
-            headers={
-                "Authorization": f"Bearer {OR_API_KEY}",
-                "Content-Type":  "application/json",
-                "HTTP-Referer":  "https://nina-assistant.local",
-                "X-Title":       "Nina Assistant",
-            },
-            json={
-                "model": OR_MODEL,
-                "messages": [
-                    {"role": "system", "content": construir_system_prompt()},
-                    {"role": "user",   "content": pregunta},
-                ],
-                "max_tokens":  150,
-                "temperature": 0.7,
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"].strip()
-    except Exception as e:
-        log(f"OpenRouter error: {e}")
-        return None
+    global _or_model_idx
+    with _or_model_lock:
+        intentos_disponibles = list(range(_or_model_idx, len(OR_MODELS))) + \
+                               list(range(0, _or_model_idx))
+
+    for i in intentos_disponibles:
+        modelo = OR_MODELS[i]
+        try:
+            resp = requests.post(
+                OR_URL,
+                headers={
+                    "Authorization": f"Bearer {OR_API_KEY}",
+                    "Content-Type":  "application/json",
+                    "HTTP-Referer":  "https://nina-assistant.local",
+                    "X-Title":       "Nina Assistant",
+                },
+                json={
+                    "model": modelo,
+                    "messages": [
+                        {"role": "system", "content": construir_system_prompt()},
+                        {"role": "user",   "content": pregunta},
+                    ],
+                    "max_tokens":  150,
+                    "temperature": 0.7,
+                },
+                timeout=15,
+            )
+
+            # Errores que indican que el modelo no está disponible →
+            # pasar al siguiente sin rendirse
+            if resp.status_code in (402, 429, 503):
+                log(f"OpenRouter [{modelo}] → {resp.status_code}, probando siguiente...")
+                with _or_model_lock:
+                    _or_model_idx = (i + 1) % len(OR_MODELS)
+                continue
+
+            resp.raise_for_status()
+
+            # Éxito: fijar este modelo como activo para las próximas consultas
+            with _or_model_lock:
+                if _or_model_idx != i:
+                    log(f"OpenRouter: modelo activo → {modelo}")
+                    _or_model_idx = i
+
+            return resp.json()["choices"][0]["message"]["content"].strip()
+
+        except requests.exceptions.Timeout:
+            log(f"OpenRouter [{modelo}] → timeout, probando siguiente...")
+            continue
+        except Exception as e:
+            log(f"OpenRouter [{modelo}] error: {e}")
+            continue
+
+    log("OpenRouter: todos los modelos fallaron.")
+    return None
 
 def consultar_local(pregunta: str) -> Optional[str]:
-    """Llama al modelo local (Qwen 0.5B). Fallback sin internet."""
+    """Llama al modelo local. Solo funciona si el servidor está activo."""
+    if not _servidor_local_activo:
+        log("Servidor local no activo — no se puede consultar offline.")
+        return None
     try:
         resp = requests.post(
             f"{URL_LOCAL}/v1/chat/completions",
@@ -723,17 +891,13 @@ def consultar_local(pregunta: str) -> Optional[str]:
         return None
 
 def consultar_llm(pregunta: str) -> Optional[str]:
-    """
-    Sistema híbrido:
-      1. Con internet → OpenRouter (Llama 3.1 8B)
-      2. Sin internet o fallo → Qwen 0.5B local
-    """
+    """Sistema híbrido: OpenRouter → Qwen local."""
     if hay_internet():
         log("Consultando OpenRouter...")
         respuesta = consultar_openrouter(pregunta)
         if respuesta:
             return respuesta
-        log("OpenRouter falló, usando modelo local...")
+        log("OpenRouter falló, intentando modelo local...")
     else:
         log("Sin internet, usando Qwen local...")
     return consultar_local(pregunta)
@@ -741,10 +905,7 @@ def consultar_llm(pregunta: str) -> Optional[str]:
 # ============ PARSER DE RECORDATORIO (OpenRouter) ============
 
 def _parsear_recordatorio_via_llm(pregunta: str) -> Optional[dict]:
-    """
-    Usa OpenRouter para parsear recordatorios en lenguaje natural → JSON.
-    Fallback al modelo local si no hay internet.
-    """
+    from datetime import datetime
     system_prompt = (
         "Eres un parser de recordatorios. "
         "Devuelve SOLO un objeto JSON válido, sin Markdown ni texto extra. "
@@ -755,7 +916,7 @@ def _parsear_recordatorio_via_llm(pregunta: str) -> Optional[dict]:
         "Para 'cron' usa hour y minute. Para 'interval' usa hours o minutes."
     )
     payload = {
-        "model": OR_MODEL,
+        "model": OR_MODELS[_or_model_idx],
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user",   "content": pregunta},
@@ -763,7 +924,6 @@ def _parsear_recordatorio_via_llm(pregunta: str) -> Optional[dict]:
         "max_tokens":  200,
         "temperature": 0.1,
     }
-    # Intentar con OpenRouter primero
     try:
         if hay_internet() and OR_API_KEY:
             resp = requests.post(OR_URL,
@@ -776,64 +936,200 @@ def _parsear_recordatorio_via_llm(pregunta: str) -> Optional[dict]:
             return json.loads(raw)
     except Exception as e:
         log(f"OpenRouter recordatorio error: {e}")
-
-    # Fallback local
     try:
-        payload["model"] = "qwen"
-        resp = requests.post(f"{URL_LOCAL}/v1/chat/completions",
-                             headers={"Content-Type": "application/json"},
-                             json=payload, timeout=40)
-        resp.raise_for_status()
-        raw = resp.json()["choices"][0]["message"]["content"].strip()
-        raw = re.sub(r"```(?:json)?|```", "", raw).strip()
-        return json.loads(raw)
+        if _servidor_local_activo:
+            payload["model"] = "qwen"
+            resp = requests.post(f"{URL_LOCAL}/v1/chat/completions",
+                                 headers={"Content-Type": "application/json"},
+                                 json=payload, timeout=40)
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"].strip()
+            raw = re.sub(r"```(?:json)?|```", "", raw).strip()
+            return json.loads(raw)
     except Exception as e:
         log(f"Local recordatorio error: {e}")
         return None
 
-# ============ SERVIDOR LOCAL (solo para fallback) ============
+# ============ SALUDO MATUTINO ============
+#
+#  Lógica de activación (dos modos, se usa el primero disponible):
+#
+#  MODO A — Hora fija (recomendado):
+#    El usuario dice "Nina, mi hora de despertar son las 7" → se guarda
+#    el dato "hora_despertar" en el perfil como "07:00".
+#    Un hilo comprueba cada minuto si la hora actual coincide.
+#
+#  MODO B — Primer wake-word matutino:
+#    Si no hay hora fija configurada, el saludo se dispara la primera
+#    vez que se detecta el wake-word entre las 05:00 y las 11:59.
+#
+#  En ambos casos el saludo solo ocurre UNA VEZ al día.
 
-def _modelo_local_disponible():
-    """Verifica qué modelo local usar como fallback."""
-    if os.path.exists(MODELO_LOCAL):
-        return MODELO_LOCAL
-    if os.path.exists(MODELO_BACKUP):
-        return MODELO_BACKUP
-    return None
+_DATO_HISTORICO_PROMPT = (
+    "Eres Nina, asistente con personalidad oscura y humor negro. "
+    "Hoy es {fecha}. Menciona UN hecho histórico real ocurrido en este "
+    "día del año (solo el día y mes, no el año de hoy) en UNA frase corta. "
+    "Luego añade un comentario sarcástico o de humor negro relacionado, "
+    "dirigido al usuario llamado {nombre}. "
+    "Máximo 2 oraciones. Sin listas ni Markdown. Solo texto plano en español."
+)
 
-def iniciar_servidor_local():
-    """Inicia llama-server con el modelo disponible (solo para fallback offline)."""
-    try:
-        if requests.get(f"{URL_LOCAL}/health", timeout=2).status_code == 200:
-            log("Servidor local ya activo.")
-            return True
-    except Exception:
-        pass
+def _generar_saludo_matutino() -> str:
+    """
+    Construye el texto del saludo matutino:
+      1. Buenos días + nombre.
+      2. Dato histórico del día vía LLM.
+      3. Toque personal de Nina.
+    """
+    from datetime import datetime
+    dias  = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"]
+    meses = ["enero","febrero","marzo","abril","mayo","junio",
+             "julio","agosto","septiembre","octubre","noviembre","diciembre"]
+    ahora = datetime.now()
+    fecha_txt = f"{dias[ahora.weekday()]} {ahora.day} de {meses[ahora.month-1]}"
 
-    modelo = _modelo_local_disponible()
-    if not modelo:
-        log("ADVERTENCIA: No hay modelo local disponible para fallback offline.")
-        log(f"Descarga Qwen 0.5B en: {MODELO_LOCAL}")
-        return False
+    nombre = obtener_dato("nombre") or "señor"
 
-    log(f"Iniciando servidor local: {os.path.basename(modelo)}...")
-    subprocess.Popen(
-        ["nice", "-n", "5", "llama-server", "-m", modelo,
-         "--host", "127.0.0.1", "--port", "8080",
-         "-n", "100", "--ctx-size", "512",
-         "-b", "16", "--threads", "3", "--mlock"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    # Saludo base
+    saludo_base = f"Buenos días, {nombre}. Son las {ahora.strftime('%H:%M')}."
+
+    # Dato histórico + toque Nina via LLM
+    prompt_usuario = (
+        f"Hoy es {fecha_txt}. Da un hecho histórico real de este día "
+        f"y un comentario sarcástico para {nombre}."
     )
-    for i in range(30):
-        time.sleep(1)
+    system = _DATO_HISTORICO_PROMPT.format(fecha=fecha_txt, nombre=nombre)
+
+    dato_historico = None
+    if hay_internet() and OR_API_KEY:
         try:
-            if requests.get(f"{URL_LOCAL}/health", timeout=2).status_code == 200:
-                log("Servidor local listo.")
-                return True
-        except Exception:
-            pass
-    log("Servidor local no respondió — Nina funcionará solo con internet.")
-    return False
+            resp = requests.post(
+                OR_URL,
+                headers={
+                    "Authorization": f"Bearer {OR_API_KEY}",
+                    "Content-Type":  "application/json",
+                    "HTTP-Referer":  "https://nina-assistant.local",
+                    "X-Title":       "Nina Assistant",
+                },
+                json={
+                    "model": OR_MODELS,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user",   "content": prompt_usuario},
+                    ],
+                    "max_tokens":  120,
+                    "temperature": 0.85,
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            dato_historico = resp.json()["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            log(f"Saludo matutino LLM error: {e}")
+
+    if not dato_historico and _servidor_local_activo:
+        try:
+            resp = requests.post(
+                f"{URL_LOCAL}/v1/chat/completions",
+                headers={"Content-Type": "application/json"},
+                json={
+                    "model": "qwen",
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user",   "content": prompt_usuario},
+                    ],
+                    "max_tokens": 100,
+                    "temperature": 0.8,
+                },
+                timeout=40,
+            )
+            resp.raise_for_status()
+            dato_historico = resp.json()["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            log(f"Saludo matutino local error: {e}")
+
+    if not dato_historico:
+        # Fallback sin LLM
+        dato_historico = "No tengo acceso a datos históricos ahora mismo, pero usted sigue aquí, lo cual es suficientemente sorprendente."
+
+    return f"{saludo_base} {dato_historico}"
+
+def _dar_saludo_matutino():
+    """Emite el saludo y marca el día como saludado."""
+    global _saludo_dado_hoy
+    with _saludo_lock:
+        if _saludo_dado_hoy:
+            return
+        _saludo_dado_hoy = True
+    log("Emitiendo saludo matutino...")
+    texto = _generar_saludo_matutino()
+    beep(frecuencia=660, duracion_ms=200, veces=1)
+    time.sleep(0.4)
+    hablar(texto)
+
+def _hilo_saludo_horario():
+    """
+    MODO A: comprueba cada 30 s si llegó la hora configurada en el perfil
+    (clave "hora_despertar", formato "HH:MM" o "H").
+    Reinicia _saludo_dado_hoy a medianoche.
+    """
+    global _saludo_dado_hoy
+    while True:
+        ahora = time.localtime()
+        # Reinicio diario a medianoche
+        if ahora.tm_hour == 0 and ahora.tm_min == 0:
+            with _saludo_lock:
+                _saludo_dado_hoy = False
+
+        hora_config = obtener_dato("hora_despertar")
+        if hora_config:
+            try:
+                partes = hora_config.replace(".", ":").split(":")
+                h_config = int(partes[0])
+                m_config = int(partes[1]) if len(partes) > 1 else 0
+                if (ahora.tm_hour == h_config and
+                        ahora.tm_min == m_config and
+                        not _saludo_dado_hoy):
+                    threading.Thread(target=_dar_saludo_matutino, daemon=True).start()
+            except Exception as e:
+                log(f"[Saludo] Error parseando hora_despertar '{hora_config}': {e}")
+
+        time.sleep(30)
+
+def _verificar_saludo_por_wake_word():
+    """
+    MODO B: llamar desde el bucle principal ANTES de responder al usuario.
+    Solo actúa si no hay hora configurada y estamos en rango matutino.
+    """
+    hora_config = obtener_dato("hora_despertar")
+    if hora_config:
+        return   # MODO A activo, no interferir
+    ahora = time.localtime()
+    if 5 <= ahora.tm_hour <= 11 and not _saludo_dado_hoy:
+        threading.Thread(target=_dar_saludo_matutino, daemon=True).start()
+        time.sleep(2)   # esperar un momento para que empiece el audio
+
+# ── Configurar hora de despertar desde comando de voz ────────────────────────
+
+def _detectar_configurar_despertar(pregunta: str) -> Optional[str]:
+    """
+    Detecta frases como "mi hora de despertar son las 7" o
+    "despiértame a las 6:30" y guarda el dato en el perfil.
+    """
+    t = _normalizar(pregunta)
+    m = re.search(
+        r'(?:hora\s+de\s+despertar|despiertame|me\s+despierto|me\s+levanto)'
+        r'.*?(?:a\s+las\s+|las\s+)?(\d{1,2})(?:[:\s](\d{2}))?',
+        t
+    )
+    if m:
+        h  = int(m.group(1))
+        mi = int(m.group(2)) if m.group(2) else 0
+        valor = f"{h:02d}:{mi:02d}"
+        guardar_dato("hora_despertar", valor)
+        _prompt_cache["ts"] = 0.0
+        return f"Anotado, señor. Lo saludaré a las {valor} cada mañana."
+    return None
 
 # ============ WAKE WORD ============
 
@@ -912,7 +1208,7 @@ def manejar_recordatorio(pregunta):
                                    f"{'hora' if 'hours' in datos['trigger_data'] else 'minuto'}s"
                        }.get(datos["trigger_type"], "")
             conf_msg = " Con confirmacion." if datos.get("con_confirmacion") else ""
-            hablar(f"Listo, senor. Recordatorio agendado {tipo_msg}.{conf_msg}")
+            hablar(f"Listo, señor. Recordatorio agendado {tipo_msg}.{conf_msg}")
         except Exception as e:
             log(f"Error agendando: {e}")
             hablar("Hubo un problema agendando el recordatorio, señor.")
@@ -947,13 +1243,16 @@ def main():
     global _mic_global
 
     init_db()
-    HA.init_ha_db()   # también inicializa tablas ML
+    HA.init_ha_db()
 
-    # Iniciar spaCy en background para no bloquear el arranque
+    # spaCy en background
     threading.Thread(target=_iniciar_spacy, daemon=True).start()
 
-    # Iniciar servidor local (fallback offline) en background
+    # Servidor local: solo si no hay internet (watchdog gestiona el resto)
     threading.Thread(target=iniciar_servidor_local, daemon=True).start()
+
+    # Hilo saludo matutino por hora fija (MODO A)
+    threading.Thread(target=_hilo_saludo_horario, daemon=True, name="saludo-matutino").start()
 
     mic = None
     try:
@@ -973,6 +1272,10 @@ def main():
 
         while True:
             if detectar_wake_word(mic):
+
+                # MODO B del saludo matutino: primer wake-word entre 5-12h
+                _verificar_saludo_por_wake_word()
+
                 hablar(random.choice(CONFIRMACIONES))
                 time.sleep(0.6)
                 mic.vaciar_buffer()
@@ -986,17 +1289,23 @@ def main():
 
                 extraer_y_guardar_perfil(pregunta)
 
+                # 0. Configurar hora de despertar
+                resp_despertar = _detectar_configurar_despertar(pregunta)
+                if resp_despertar:
+                    hablar(resp_despertar)
+                    time.sleep(0.8); mic.vaciar_buffer(); continue
+
                 # 1. Comandos directos (spaCy + tags)
                 respuesta = manejar_comando_directo(pregunta)
                 if respuesta:
                     hablar(respuesta)
                     time.sleep(0.8); mic.vaciar_buffer(); continue
 
-                # 2. Recordatorios (parser regex + OpenRouter/local)
+                # 2. Recordatorios
                 if manejar_recordatorio(pregunta):
                     time.sleep(0.8); mic.vaciar_buffer(); continue
 
-                # 3. LLM híbrido (OpenRouter → local)
+                # 3. LLM híbrido
                 log("Consultando LLM...")
                 respuesta = consultar_llm(pregunta)
 
@@ -1008,7 +1317,7 @@ def main():
                         if len(_turnos_sesion) >= 10:
                             threading.Thread(target=cerrar_sesion_y_guardar, daemon=True).start()
                 else:
-                    hablar("Lo siento, senor. No pude procesar eso en este momento.")
+                    hablar("Lo siento, señor. No pude procesar eso en este momento.")
 
                 time.sleep(0.8)
                 mic.vaciar_buffer()
@@ -1019,6 +1328,10 @@ def main():
         hablar("Hasta luego, señor.")
     finally:
         if mic: mic.cerrar()
+        # Apagar servidor local limpiamente al salir
+        with _servidor_local_lock:
+            if _servidor_local_activo:
+                _apagar_servidor_local()
 
 if __name__ == "__main__":
     main()
