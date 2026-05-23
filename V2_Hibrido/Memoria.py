@@ -714,3 +714,4 @@ def parsear_recordatorio_nuevo(texto: str) -> dict | None:
         }
 
     return None
+
